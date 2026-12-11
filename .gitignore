@@ -1,0 +1,5 @@
+# Built program: shipped as a release download, not in the repository.
+*.exe
+*.zip
+# Personal settings backups.
+*-backup.json
