@@ -23,6 +23,17 @@ Unblock-File $exe
 Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name TaskbarUnderlap -Value "`"$exe`""
 "TaskbarUnderlap installed to $exe and set to start with Windows."
 
+# Shortcuts in the Start menu (so searching for "Taskbar Underlap" finds it) and on the desktop.
+$shell = New-Object -ComObject WScript.Shell
+foreach ($folder in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) {
+    $link = $shell.CreateShortcut((Join-Path $folder 'Taskbar Underlap.lnk'))
+    $link.TargetPath = $exe
+    $link.WorkingDirectory = $target
+    $link.Description = 'Continues apps under a see-through taskbar'
+    $link.Save()
+}
+"Shortcuts added to the Start menu and the desktop."
+
 # Start TranslucentTB (Microsoft Store version) with Windows: the switch in Settings > Apps > Startup.
 $task = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\28017CharlesMilette.TranslucentTB_v826wp6bftszj\TranslucentTB'
 if (Test-Path $task) {

@@ -3,3 +3,4 @@
 *.zip
 # Personal settings backups.
 *-backup.json
+test-results/
