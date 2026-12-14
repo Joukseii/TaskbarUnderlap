@@ -54,6 +54,7 @@ static class Native
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT place);
     [DllImport("user32.dll")] public static extern bool SetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT place);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int show);
@@ -280,7 +281,10 @@ static class Settings
 // Windows holds a maximized window to the screen minus the taskbar, and getting around that stalls
 // every program for up to a second each time. So a maximized window of such an app is made a normal
 // window as big as the whole screen instead ("full size"), with square corners and no border, so it
-// looks maximized. Its restore size is kept here, and it behaves as a maximized window would:
+// looks maximized. The thin resize edges a browser keeps inside its window, along its top and left side,
+// go just past the screen's edges, so the top of the screen is its tabs and title bar, as on a maximized
+// window, and the left edge is the page. Its restore size is kept here, and it behaves as a maximized
+// window would:
 //  - its maximize button, or a double-click on its title bar, gives it its restore size back;
 //  - Win+Down restores it; Win+Up leaves it full size;
 //  - dragged by its title bar, it is full size while dragged, and takes its restore size where it is
@@ -300,6 +304,7 @@ static class Underneath
     const int WPF_RESTORETOMAXIMIZED = 2;
     const int WS_CHILD = 0x40000000, WS_THICKFRAME = 0x40000, WS_EX_TOOLWINDOW = 0x80;
     const int Settle = 300;   // ms at most that a window made bigger here may take to draw its new part
+    const int MaxEdge = 40;   // rows or columns at most that a window's own resize edge inside it is taken to be
     static readonly HashSet<string> Browsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe", "zen.exe",
@@ -327,6 +332,7 @@ static class Underneath
     static readonly Native.EnumProc scanOne = ScanOne;
     static readonly Dictionary<uint, string> paths = new Dictionary<uint, string>();
     static readonly Dictionary<string, int[]> borders = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, int[]> edges = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
     static readonly Dictionary<string, string> sizes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     static Dictionary<string, bool> chosen;   // the user's own choices, by program file name
     static bool changing;                     // a window is being changed here just now
@@ -441,7 +447,7 @@ static class Underneath
         int dx, dy;
         if (zoomed) MakeFull(hwnd, m);
         else if (Native.IsArranged(hwnd)) MakeTaller(hwnd, m, screen);
-        else if (FullSized(hwnd, screen, out dx, out dy) && dx >= 0 && dy >= 0 && dx <= 48 && dy <= 48) Adopt(hwnd, m, screen);
+        else if (FullSized(hwnd, screen, out dx, out dy) && dx >= -MaxEdge && dy >= -MaxEdge && dx <= 48 && dy <= 48) Adopt(hwnd, m, screen);
     }
 
     // A visible, resizable top-level window of an app chosen to reach under the taskbar.
@@ -587,7 +593,8 @@ static class Underneath
             || !BottomTaskbar(hwnd, out screen) || !FullSized(hwnd, screen, out dx, out dy)) { Look(hwnd); return; }
         Made m;
         made.TryGetValue(hwnd, out m);
-        if (Math.Abs(dx) <= 8 && Math.Abs(dy) <= 8) { Adopt(hwnd, m, screen); return; }
+        int[] e = EdgesOf(hwnd);
+        if (Math.Abs(dx + e[0]) <= 8 && Math.Abs(dy + e[1]) <= 8) { Adopt(hwnd, m, screen); return; }
 
         Native.RECT normal = m != null && m.Full && !Empty(m.Normal) ? m.Normal : RestoreSize(hwnd, screen);
         Native.RECT r;
@@ -609,19 +616,22 @@ static class Underneath
         Done();
     }
 
-    // True if the window's visible frame is the size of the screen. It must have an invisible resize
-    // border, so a full-screen video or game is not taken for one.
+    // True if the window's visible frame is the size of the screen, or a little bigger for its own
+    // resize edges past the screen's edges (see Fit). It must have an invisible resize border, so a
+    // full-screen video or game is not taken for one.
     static bool FullSized(IntPtr hwnd, Native.MONITORINFO screen, out int dx, out int dy)
     {
         Native.RECT frame = Native.Frame(hwnd), r;
         dx = frame.L - screen.Monitor.L;
         dy = frame.T - screen.Monitor.T;
         if (!Native.GetWindowRect(hwnd, out r) || r.L >= frame.L) return false;
-        return Math.Abs(frame.R - frame.L - (screen.Monitor.R - screen.Monitor.L)) <= 2
-            && Math.Abs(frame.B - frame.T - (screen.Monitor.B - screen.Monitor.T)) <= 2;
+        int wider = frame.R - frame.L - (screen.Monitor.R - screen.Monitor.L);
+        int taller = frame.B - frame.T - (screen.Monitor.B - screen.Monitor.T);
+        return wider >= -2 && wider <= 2 * MaxEdge + 2 && taller >= -2 && taller <= MaxEdge + 2;
     }
 
-    // The window rectangle whose visible frame is the whole screen, from the program's resize borders.
+    // The window rectangle whose visible frame is the whole screen, from the program's resize borders,
+    // with its own resize edges just past the screen's edges (see Fit).
     static Native.RECT Cover(IntPtr hwnd, Native.MONITORINFO screen)
     {
         int[] b;
@@ -634,20 +644,65 @@ static class Underneath
             b = new[] { side, 0, side, side };
         }
         Native.RECT all = screen.Monitor;
-        return new Native.RECT { L = all.L - b[0], T = all.T - b[1], R = all.R + b[2], B = all.B + b[3] };
+        int[] e = EdgesOf(hwnd);
+        return new Native.RECT { L = all.L - b[0] - e[0], T = all.T - b[1] - e[1], R = all.R + b[2] + e[2], B = all.B + b[3] };
     }
 
     // Puts a normal window exactly where its visible frame is the whole screen, and notes its borders.
+    // The resize edges a browser keeps inside its window go just past the screen's edges: the top of the
+    // screen then picks its tabs or drags it, and the left edge is the page, as on a maximized window,
+    // instead of resizing it.
     static void Fit(IntPtr hwnd, Native.MONITORINFO screen)
     {
         Native.RECT r, frame = Native.Frame(hwnd);
         if (!Native.GetWindowRect(hwnd, out r)) return;
         int[] b = { frame.L - r.L, frame.T - r.T, r.R - frame.R, r.B - frame.B };
         if (b[0] >= 0 && b[1] >= 0 && b[2] >= 0 && b[3] >= 0) borders[ProgramOf(hwnd)] = b;
-        if (Same(frame, screen.Monitor)) return;
+        int[] e = InnerEdges(hwnd, frame);
+        if (e != null) edges[ProgramOf(hwnd)] = e; else e = EdgesOf(hwnd);   // no answer: as last time
         Native.RECT all = screen.Monitor;
-        Native.SetWindowPos(hwnd, IntPtr.Zero, all.L - b[0], all.T - b[1],
-            all.R - all.L + b[0] + b[2], all.B - all.T + b[1] + b[3], Resize);
+        var want = new Native.RECT { L = all.L - e[0], T = all.T - e[1], R = all.R + e[2], B = all.B };
+        if (Same(frame, want)) return;
+        Native.SetWindowPos(hwnd, IntPtr.Zero, want.L - b[0], want.T - b[1],
+            want.R - want.L + b[0] + b[2], want.B - want.T + b[1] + b[3], Resize);
+    }
+
+    // How far a normal window's own resize edges reach inside its visible frame, along its left side,
+    // top and right side: browsers draw their own title bar and keep thin edges there for resizing
+    // (Chrome at 125% scaling: 8 rows along the top, 1 column along the left). The window is asked
+    // what is at each point, from the middle of each side inwards; null if it doesn't answer in time.
+    static int[] InnerEdges(IntPtr hwnd, Native.RECT frame)
+    {
+        const int HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14, HTBOTTOMLEFT = 16, HTBOTTOMRIGHT = 17;
+        int x = (frame.L + frame.R) / 2, y = (frame.T + frame.B) / 2;
+        int left = Band(hwnd, frame.L, y, 1, 0, HTLEFT, HTTOPLEFT, HTBOTTOMLEFT);
+        int top = left < 0 ? -1 : Band(hwnd, x, frame.T, 0, 1, HTTOP, HTTOPLEFT, HTTOPRIGHT);
+        int right = top < 0 ? -1 : Band(hwnd, frame.R - 1, y, -1, 0, HTRIGHT, HTTOPRIGHT, HTBOTTOMRIGHT);
+        return right < 0 ? null : new[] { left, top, right };
+    }
+
+    // How many points in a row, from (x, y) a step (dx, dy) at a time, the window says are one of the
+    // given resize edges; 0 if it says so all the way (not a thin edge, so nothing is hidden); -1 if it
+    // doesn't answer in time.
+    static int Band(IntPtr hwnd, int x, int y, int dx, int dy, int a, int b, int c)
+    {
+        const uint WM_NCHITTEST = 0x84, SMTO_ABORTIFHUNG = 0x2;
+        for (int i = 0; i < MaxEdge; i++, x += dx, y += dy)
+        {
+            IntPtr hit;
+            if (Native.SendMessageTimeout(hwnd, WM_NCHITTEST, IntPtr.Zero, (IntPtr)((y << 16) | (x & 0xFFFF)), SMTO_ABORTIFHUNG, 100, out hit) == IntPtr.Zero)
+                return -1;
+            int what = hit.ToInt32();
+            if (what != a && what != b && what != c) return i;
+        }
+        return 0;
+    }
+
+    // The program's resize edges inside its window, as last asked: left, top, right.
+    static int[] EdgesOf(IntPtr hwnd)
+    {
+        int[] e;
+        return edges.TryGetValue(ProgramOf(hwnd), out e) ? e : new[] { 0, 0, 0 };
     }
 
     // Square corners and no outline, as on a maximized window; or back to how Windows draws it.
