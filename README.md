@@ -13,7 +13,8 @@ TaskbarUnderlap fills that space in one of two ways:
   it. The space behind the taskbar is filled with the app's own background color, continued down from its bottom
   edge.
 
-Either way, the taskbar stays on top and gets every click as usual.
+Either way, the taskbar stays on top and gets every click as usual. If you'd rather the taskbar icons didn't float
+over your apps, [Settings](#settings) has a see-through guide bar and shadows you can turn on.
 
 ## What it does
 
@@ -34,6 +35,9 @@ Either way, the taskbar stays on top and gets every click as usual.
   at once.
 - **Stays out of the way.** Nothing is drawn over the desktop, under menus and link popups, or behind full-screen
   videos and games. Full screen in a browser (a video's full-screen button, or F11) works as usual.
+- **Lets you pick the look.** A see-through guide bar behind the taskbar, soft shadows behind its icons and text,
+  along its top edge or over the bottom of the app, and how much white pages are darkened. The guide bar and
+  shadows are off until you turn them on.
 
 ## Full-size browser windows
 
@@ -51,7 +55,8 @@ work a little differently from a maximized window:
   untick the browser in the tray menu.
 - The one-pixel line along the very top of the screen is a shade lighter than in a maximized window.
 
-When TaskbarUnderlap exits or is turned off, full-size windows are maximized again, with their normal size kept.
+When TaskbarUnderlap exits or is turned off, or **Show web pages under the taskbar** is turned off in Settings,
+full-size windows are maximized again, with their normal size kept.
 
 ## Requirements
 
@@ -71,24 +76,62 @@ When TaskbarUnderlap exits or is turned off, full-size windows are maximized aga
    ```
 
 This copies the program to `%LOCALAPPDATA%\Programs\TaskbarUnderlap`, adds **Taskbar Underlap** shortcuts to
-the Start menu and the desktop, starts it, and sets it to start with Windows. If TranslucentTB is installed, it
-also sets TranslucentTB to start with Windows.
+the Start menu and the desktop, starts it with its Settings window open, and sets it to start with Windows. If
+TranslucentTB is installed, it also sets TranslucentTB to start with Windows.
 
-If you exit it, start it again from the Start menu (search for "Taskbar Underlap") or the desktop shortcut.
+If you exit it, start it again from the Start menu (search for "Taskbar Underlap") or the desktop shortcut. While
+it's running, the same shortcuts open its Settings.
 
 The program isn't signed, so Windows SmartScreen or your antivirus may warn about it the first time. The full
 source is in this repository if you'd rather build it yourself (see below).
 
 ## Use
 
-A blue icon appears next to the clock (it may be under the `^` arrow). Right-click it for:
+A blue icon appears next to the clock (it may be under the `^` arrow). Double-click it to open Settings, or
+right-click it for:
 
-- **Extend apps under taskbar**: turn the effect on or off (double-clicking the icon does the same).
+- **Settings…**: every option, in one window (see below).
+- **Turned on**: turn the whole thing on or off.
 - **Apps shown under the taskbar**: the apps along the bottom of the screen right now, and any you've picked before.
   Ticked apps show under the taskbar for real, like browsers do. Untick a browser to have it stop above the taskbar
   and get the continued color instead.
 - **Start with Windows**: on or off.
 - **Exit**.
+
+## Settings
+
+Changes show right away and are kept. **Reset to defaults** puts everything back the way it was after installing.
+
+**General**
+
+- **Turn on Taskbar Underlap**: the same as **Turned on** in the tray menu.
+- **Start with Windows**.
+
+**Under the taskbar**
+
+- **Show web pages under the taskbar**: maximized browsers are made as big as the screen, as described above. Turn
+  it off to have browsers stop above the taskbar like other apps, with their color continued instead.
+  **Choose apps…** picks which apps are treated this way, the same list as in the tray menu.
+- **Continue the colors of other apps**: turn it off to leave the space behind the taskbar clear, so whatever is
+  behind the app shows there (usually the wallpaper).
+- **Darken behind white pages**: **Off**, **Light**, **Medium** (the default) or **Strong**.
+
+**Guide bar**
+
+- **Show a guide bar behind the taskbar icons**: a see-through bar the size of the taskbar, so the icons sit on
+  something instead of floating over the page. Pick its **Color** (grey, dark, light or your Windows accent color)
+  and **Opacity**.
+- **Rounded, with a small gap around it**: rounded ends, a little in from the edges of the screen.
+
+**Shadows**
+
+- **Behind the taskbar icons and text**: a soft shadow that keeps the icons and the clock readable over any page.
+  **Strength** sets how dark it gets.
+- **Along the top of the taskbar**: a soft shadow just inside the taskbar's top edge.
+- **Above the taskbar, over the app**: a soft shadow over the bottom of the app, as if the taskbar floated above it.
+  The color continued under the taskbar is still the app's own, not the shadowed one.
+
+Settings are kept in the registry, under `HKCU\Software\TaskbarUnderlap`.
 
 ## Uninstall
 
@@ -118,12 +161,19 @@ Only plain parts of that row are stretched: flat colors and smooth gradients wit
 or busy parts (text, photo detail, borders) are covered with the flat background color around them. When a window
 shows no plain background at all (a row of photos across it), the last background it showed is used.
 
+**Guide bar and shadows.** A second see-through window sits between the taskbar and the continued colors and draws
+these. Clicks pass straight through it too. For the icon shadows, it asks the taskbar for a copy of its own picture:
+about once a second while you use the PC, a few times just after a window opens, closes or comes to the front, and
+when the clock's minute changes. Whatever in that copy is brighter than the taskbar's faint button backgrounds is an
+icon or text, and gets a soft shadow under it.
+
 Two tests check this offline, on a folder of full-page screenshots, running the same code as the app:
 `tests\run-edge-test.ps1` treats every few pixels down each page as the taskbar's edge and saves sheets of the
 results, and `tests\run-scroll-test.ps1` scrolls each page past the taskbar and measures how much it flickers.
 
 While you're using the PC it checks once per screen refresh, which uses about 0.3% of one CPU core. After a few
-seconds without input it slows down to about 0.1%.
+seconds without input it slows down to about 0.1%. The icon shadows add about a millisecond of work for each copy of
+the taskbar, and none when nothing on the taskbar has changed.
 
 ## Build from source
 
@@ -142,3 +192,8 @@ This produces `TaskbarUnderlap.exe` next to the source. Then run `install.ps1` a
 - Only a taskbar at the bottom of the screen is supported.
 - Auto-hide taskbars are left alone, since the app already reaches the bottom of the screen there.
 - Full-size browser windows behave a little differently from maximized ones (see above).
+- It's made for the taskbar's dark mode, with white icons. With a light taskbar, set **Darken behind white pages**
+  to **Off**. Icon shadows become a faint light glow there, and only colorful icons get it, not dark text such as
+  the clock.
+- An icon's shadow can trail a change on the taskbar, such as a new badge, by up to a second while you use the PC,
+  or a few seconds when you're away. A button's hover highlight gets no shadow.

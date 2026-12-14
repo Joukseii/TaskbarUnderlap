@@ -125,6 +125,8 @@ static class Native
     [DllImport("gdi32.dll")]
     public static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER info, uint usage, out IntPtr bits, IntPtr section, uint offset);
     [DllImport("shell32.dll")] public static extern IntPtr SHAppBarMessage(uint msg, ref APPBARDATA data);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint process);
 
     // Snapped into half, a third or a quarter of the screen. Windows 10 before 2019 cannot tell.
     static bool noArranged;
@@ -133,6 +135,140 @@ static class Native
         if (noArranged) return false;
         try { return IsWindowArrangedApi(hwnd); }
         catch (EntryPointNotFoundException) { noArranged = true; return false; }
+    }
+}
+
+// The choices made in the Settings window, kept in the registry under HKCU\Software\TaskbarUnderlap.
+static class Settings
+{
+    const string Key = @"Software\TaskbarUnderlap";
+
+    public static bool On;               // the whole program
+    public static bool PagesUnder;       // chosen apps (browsers) reach under the taskbar for real
+    public static bool ContinueColors;   // other apps' colors carry on under the taskbar
+    public static int Darken;            // percent: how much white apps and pages are darkened there
+    public static bool GuideBar;         // a see-through bar behind the taskbar's icons
+    public static int GuideColor;        // one of ColorNames
+    public static int GuideOpacity;      // percent
+    public static bool GuideRounded;     // the bar a little in from the edges, with round ends
+    public static bool IconShadows;      // shadows behind the taskbar's icons and text
+    public static int ShadowStrength;    // percent
+    public static bool TopShadow;        // a shadow along the top of the taskbar, inside it
+    public static bool LiftShadow;       // a shadow above the taskbar, over the app, as if the taskbar floated
+
+    public static readonly string[] DarkenNames = { "Off", "Light", "Medium", "Strong" };
+    public static readonly int[] DarkenLevels = { 0, 25, 50, 75 };
+    public static readonly string[] ColorNames = { "Grey", "Dark", "Light", "Accent color" };
+
+    public static int Version;       // goes up with every change, so what was drawn before can be redrawn
+    public static Action Changed;    // told after a change, to show it at once
+
+    static Settings() { Defaults(); }
+
+    public static void Defaults()
+    {
+        On = PagesUnder = ContinueColors = true;
+        Darken = 50;
+        GuideBar = GuideRounded = false;
+        GuideColor = 0;
+        GuideOpacity = 40;
+        IconShadows = TopShadow = LiftShadow = false;
+        ShadowStrength = 60;
+    }
+
+    public static void Load()
+    {
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(Key))
+        {
+            if (key == null) return;
+            On = Get(key, "On", On);
+            PagesUnder = Get(key, "PagesUnder", PagesUnder);
+            ContinueColors = Get(key, "ContinueColors", ContinueColors);
+            Darken = Get(key, "Darken", Darken, 0, 100);
+            GuideBar = Get(key, "GuideBar", GuideBar);
+            GuideColor = Get(key, "GuideColor", GuideColor, 0, ColorNames.Length - 1);
+            GuideOpacity = Get(key, "GuideOpacity", GuideOpacity, 5, 95);
+            GuideRounded = Get(key, "GuideRounded", GuideRounded);
+            IconShadows = Get(key, "IconShadows", IconShadows);
+            ShadowStrength = Get(key, "ShadowStrength", ShadowStrength, 10, 100);
+            TopShadow = Get(key, "TopShadow", TopShadow);
+            LiftShadow = Get(key, "LiftShadow", LiftShadow);
+        }
+    }
+
+    // Saves the settings and shows them at once.
+    public static void Apply()
+    {
+        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(Key))
+        {
+            Set(key, "On", On ? 1 : 0);
+            Set(key, "PagesUnder", PagesUnder ? 1 : 0);
+            Set(key, "ContinueColors", ContinueColors ? 1 : 0);
+            Set(key, "Darken", Darken);
+            Set(key, "GuideBar", GuideBar ? 1 : 0);
+            Set(key, "GuideColor", GuideColor);
+            Set(key, "GuideOpacity", GuideOpacity);
+            Set(key, "GuideRounded", GuideRounded ? 1 : 0);
+            Set(key, "IconShadows", IconShadows ? 1 : 0);
+            Set(key, "ShadowStrength", ShadowStrength);
+            Set(key, "TopShadow", TopShadow ? 1 : 0);
+            Set(key, "LiftShadow", LiftShadow ? 1 : 0);
+        }
+        Touch();
+        if (Changed != null) Changed();
+    }
+
+    // Windows' colors or theme changed: whatever uses them is drawn again.
+    public static void Touch() { Version++; }
+
+    static bool Get(RegistryKey key, string name, bool fallback)
+    {
+        object value = key.GetValue(name);
+        return value is int ? (int)value != 0 : fallback;
+    }
+
+    static int Get(RegistryKey key, string name, int fallback, int min, int max)
+    {
+        object value = key.GetValue(name);
+        return value is int ? Math.Max(min, Math.Min(max, (int)value)) : fallback;
+    }
+
+    static void Set(RegistryKey key, string name, int value) { key.SetValue(name, value, RegistryValueKind.DWord); }
+
+    // Windows' light taskbar has dark icons and text, which get a light glow instead of a shadow.
+    public static bool LightTaskbar()
+    {
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+        {
+            object value = key == null ? null : key.GetValue("SystemUsesLightTheme");
+            return value is int && (int)value != 0;
+        }
+    }
+
+    public static Color GuideRgb()
+    {
+        switch (GuideColor)
+        {
+            case 1: return Color.FromArgb(24, 24, 24);
+            case 2: return Color.FromArgb(240, 240, 240);
+            case 3: return Accent();
+            default: return Color.FromArgb(128, 128, 128);
+        }
+    }
+
+    // The accent color chosen in Windows' Personalization settings.
+    static Color Accent()
+    {
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM"))
+        {
+            object value = key == null ? null : key.GetValue("AccentColor");
+            if (value is int)
+            {
+                int c = (int)value;   // stored as 0xAABBGGRR
+                return Color.FromArgb(c & 255, (c >> 8) & 255, (c >> 16) & 255);
+            }
+        }
+        return Color.FromArgb(0, 120, 212);
     }
 }
 
@@ -1136,7 +1272,6 @@ sealed class Extension : Form
     const int Cover = 1;                            // rows of app edge drawn over: a window's 1-pixel
                                                     // bottom outline sits there when it is snapped
     const int Step = 16;                            // spacing when looking for which window is where
-    const double Darken = 0.5;                      // how much white apps are darkened
     const int BrightAbove = 170, DarkBelow = 140;   // 0-255; the gap stops flicker in between
     const int SettleTime = 150;                     // ms a scroll-in brightness has to last to count
     const int HotTime = 2500;                       // ms after input or a window change to watch every frame
@@ -1169,6 +1304,9 @@ sealed class Extension : Form
     readonly Dictionary<IntPtr, Shade> shades = new Dictionary<IntPtr, Shade>();
     readonly List<IntPtr> owners = new List<IntPtr>();
     public List<IntPtr> Windows { get { return owners; } }   // the windows along this taskbar just now
+    readonly Decor decor;      // the guide bar and shadows, drawn just over this
+    bool restyle;              // the settings changed: draw again at the next check
+    volatile int[] liftUndo;   // per sample row: how much to brighten it (16.16), to undo the shadow above the taskbar
 
     // The watcher thread copies the screen just above the taskbar and hands over rows that changed.
     public static volatile int LastWindowChange;
@@ -1190,6 +1328,7 @@ sealed class Extension : Form
         fade.Interval = 15;
         fade.Tick += delegate { FadeStep(); };
         GC.KeepAlive(Handle);   // created now, so the watcher can hand rows to this thread
+        decor = new Decor(taskbar);
         watcher = new Thread(Watch) { IsBackground = true, Name = "Taskbar edge watcher" };
         watcher.Start();
     }
@@ -1220,6 +1359,9 @@ sealed class Extension : Form
         }
     }
 
+    // A full-screen app was covering the taskbar at the last check.
+    public bool Covered { get; private set; }
+
     // Runs on a timer: keeps up with the taskbar's position, full-screen apps, popups, and darkness
     // changes that are waiting to settle. New colors arrive from the watcher as they happen.
     public void Check()
@@ -1228,8 +1370,9 @@ sealed class Extension : Form
         if (!Native.GetWindowRect(bar, out r)) { Pause(); return; }
         Rectangle now = Rectangle.FromLTRB(r.L, r.T, r.R, r.B);
 
-        // A full-screen video or game covers the taskbar: get out of the way.
-        if (now.Width < 100 || now.Height < 10 || now.Top < SampleRows + Cover + 2 || FullScreenApp()) { Pause(); return; }
+        // A full-screen video or game covers the taskbar: get out of the way until it is gone.
+        Covered = now.Width < 100 || now.Height < 10 || now.Top < SampleRows + Cover + 2 || FullScreenApp();
+        if (Covered) { Pause(); return; }
         if (now != area) { area = now; Allocate(area); latest = null; redraw = true; }
         lock (gate)
         {
@@ -1237,8 +1380,15 @@ sealed class Extension : Form
             if (watchArea.IsEmpty) wake.Set();
             watchArea = area;
         }
+        // The guide bar and shadows come back together with the extension, once it has the edge again.
+        if (latest != null) ShowDecor();
         // New colors arrive from the watcher; this only catches what changes without new pixels.
-        if (latest != null && (Busy || Underneath.Moved() || unchecked(Environment.TickCount - lastProcess) > 1000)) Process(latest);
+        if (latest != null && (restyle || Busy || Underneath.Moved() || unchecked(Environment.TickCount - lastProcess) > 1000))
+        {
+            restyle = false;
+            Process(latest);
+        }
+        else PlaceUnderTaskbar();
     }
 
     public void Pause()
@@ -1246,6 +1396,51 @@ sealed class Extension : Form
         lock (gate) watchArea = Rectangle.Empty;
         latest = null;
         HideNow();
+        decor.Pause();
+        SetUndo();
+    }
+
+    // The settings changed: darkness is worked out again from scratch, and the picture redrawn.
+    public void Restyle()
+    {
+        shades.Clear();
+        redraw = true;
+        restyle = true;
+    }
+
+    // A window came, went or was switched to, which changes the taskbar's buttons.
+    public void Poke() { decor.Poke(); }
+
+    void ShowDecor()
+    {
+        decor.ShowOver(area);
+        SetUndo();
+    }
+
+    // The shadow above the taskbar falls on the rows the watcher copies: it is undone there, so the
+    // app's own colors are what gets continued.
+    void SetUndo()
+    {
+        int[] undo = null;
+        for (int y = 0; y < SampleRows; y++)
+        {
+            double dark = decor.LiftAt(Cover + SampleRows - y);   // y = 0 is the highest row
+            if (dark <= 0) continue;
+            if (undo == null) { undo = new int[SampleRows]; for (int i = 0; i < SampleRows; i++) undo[i] = 65536; }
+            undo[y] = (int)Math.Round(65536 / (1 - dark));
+        }
+        int[] old = liftUndo;
+        if (old == null ? undo == null : undo != null && old.SequenceEqual(undo)) return;
+        liftUndo = undo;
+        resend = true;
+    }
+
+    static int Brighter(int c, int times)
+    {
+        int r = Math.Min(255, (((c >> 16) & 255) * times + 32768) >> 16);
+        int g = Math.Min(255, (((c >> 8) & 255) * times + 32768) >> 16);
+        int b = Math.Min(255, ((c & 255) * times + 32768) >> 16);
+        return (c & unchecked((int)0xFF000000)) | (r << 16) | (g << 8) | b;
     }
 
     void HideNow()
@@ -1309,6 +1504,7 @@ sealed class Extension : Form
         latest = edge;
         edgeSeen = seen;
         Process(edge);
+        if (!decor.Visible) ShowDecor();
     }
 
     void Allocate(Rectangle area)
@@ -1489,15 +1685,17 @@ sealed class Extension : Form
         int width = 0;
         int[] pixels = null, lastPixels = null;
         long[] keys = new long[SampleRows];
-        int changingFrames = 0;
+        int changingFrames = 0, resumed = 0;
 
         while (running)
         {
             Rectangle at;
             lock (gate) at = watchArea;
-            if (at.IsEmpty) { wake.WaitOne(100); continue; }
+            if (at.IsEmpty) { wake.WaitOne(100); resumed = Environment.TickCount; continue; }
 
-            if (Hot()) { if (Native.DwmFlush() != 0) Thread.Sleep(7); }
+            // Copy at the next frame when something is to be redone, and every frame for a moment after
+            // a pause such as a full-screen video, while the screen settles.
+            if (resend || Hot() || unchecked(Environment.TickCount - resumed) < 1000) { if (Native.DwmFlush() != 0) Thread.Sleep(7); }
             else
             {
                 int until = Environment.TickCount + (IdleTime() < 60000 ? 750 : 2000);
@@ -1542,11 +1740,13 @@ sealed class Extension : Form
             // Per column, the middle of the last rows by brightness, so a line of text or a 1-pixel
             // border on the edge does not get stretched into a streak.
             int[] edge = new int[at.Width];
+            int[] undo = liftUndo;
             for (int x = 0; x < at.Width; x++)
             {
                 for (int y = 0; y < SampleRows; y++)
                 {
                     int c = lastPixels[y * at.Width + x];
+                    if (undo != null) c = Brighter(c, undo[y]);
                     long key = ((long)Luma(c) << 32) | (uint)c;
                     int i = y;
                     for (; i > 0 && keys[i - 1] > key; i--) keys[i] = keys[i - 1];
@@ -1577,7 +1777,7 @@ sealed class Extension : Form
             || unchecked(Environment.TickCount - Underneath.LastChange) < HotTime;
     }
 
-    static int IdleTime()
+    public static int IdleTime()
     {
         var input = new Native.LASTINPUTINFO();
         input.Size = Marshal.SizeOf(typeof(Native.LASTINPUTINFO));
@@ -1607,7 +1807,7 @@ sealed class Extension : Form
             shade.Seen = true;
 
             bool want = brightness > BrightAbove || (shade.Target > 0 && brightness >= DarkBelow);
-            double target = want ? Darken : 0;
+            double target = want ? Settings.Darken / 100.0 : 0;
             if (target == shade.Target) { shade.PendingSince = 0; continue; }
             if (isNew || switched)
             {
@@ -1653,6 +1853,7 @@ sealed class Extension : Form
             int cover, under;
             if (window == IntPtr.Zero || held[x] == Hole) cover = under = 0;
             else if (real[x]) { cover = 0; under = (int)Math.Round(dark * 255) << 24; }
+            else if (!Settings.ContinueColors) cover = under = 0;   // turned off: what is behind shows
             else cover = under = Darker(held[x], 1 - dark);
             if (coverRow[x] != cover || underRow[x] != under) { coverRow[x] = cover; underRow[x] = under; changed = true; }
             any |= cover != 0 || under != 0;
@@ -1716,10 +1917,13 @@ sealed class Extension : Form
         Render();
     }
 
+    // Directly under the taskbar, or under the guide bar and shadows when they show.
     void PlaceUnderTaskbar()
     {
-        if (!Visible || Native.GetWindow(bar, GW_HWNDNEXT) == Handle) return;
-        Native.SetWindowPos(Handle, bar, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!Visible) return;
+        IntPtr above = decor.Visible ? decor.Handle : bar;
+        if (Native.GetWindow(above, GW_HWNDNEXT) == Handle) return;
+        Native.SetWindowPos(Handle, above, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     protected override void Dispose(bool disposing)
@@ -1730,6 +1934,426 @@ sealed class Extension : Form
             wake.Set();
             watcher.Join(1000);
             fade.Dispose();
+            decor.Dispose();
+        }
+        if (original != IntPtr.Zero) Native.SelectObject(memory, original);
+        if (picture != IntPtr.Zero) Native.DeleteObject(picture);
+        if (memory != IntPtr.Zero) Native.DeleteDC(memory);
+        original = picture = memory = IntPtr.Zero;
+        base.Dispose(disposing);
+    }
+}
+
+// The looks chosen in the Settings window, drawn behind the taskbar's icons: a see-through guide bar,
+// shadows behind the icons and text, a shadow along the top of the taskbar, and one cast above it over
+// the app. It sits directly under the taskbar and over the extension, so it shows over the app or the
+// page but under the icons. Clicks pass straight through it.
+//
+// The icons' shadows come from a copy of the taskbar on its own, without what is behind it. Windows
+// draws that copy on black, so whatever is brighter than the taskbar's own faint button plates is an
+// icon or text. It is copied on another thread: every second or so while the PC is in use, soon after
+// windows come and go, and when the clock's minute changes.
+sealed class Decor : Form
+{
+    const int WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80;
+    const int WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000;
+    const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10, GW_HWNDNEXT = 2;
+    const uint PW_RENDERFULLCONTENT = 2;
+    const double LiftDark = 0.35;   // the shadow above the taskbar at its darkest, right next to it
+    const double TopDark = 0.4;     // the shadow along the top of the taskbar at its darkest
+    const int Plate = 96;           // brightness (0-255) of the taskbar's button plates and the search box's
+                                    // outline, or less: these get no shadow
+
+    readonly IntPtr bar;
+    Rectangle area;        // the taskbar, when last drawn
+    int above;             // rows drawn above the taskbar: the shadow over the app
+    int made = -1;         // the Settings.Version the backdrop was made for
+    int[] backdrop;        // the guide bar and the edge shadows, premultiplied, top row first
+    int[] canvas;          // the backdrop with the icons' shadows on it: what is handed to Windows
+    byte[] iconShade;      // the icons' shadow over the taskbar, a byte a pixel; null until copied
+    bool glow;             // a light taskbar: its dark icons get a light glow instead of a shadow
+    IntPtr memory, picture, pictureBits, original;
+    int pictureWidth, pictureHeight;
+
+    readonly Thread copier;
+    readonly object gate = new object();
+    readonly AutoResetEvent wake = new AutoResetEvent(false);
+    Rectangle copyArea;           // guarded by gate; empty while icon shadows are off or not shown
+    volatile bool running = true, recopy;
+    volatile int poked;           // when a window last came, went or was switched to
+
+    public Decor(IntPtr taskbar)
+    {
+        bar = taskbar;
+        FormBorderStyle = FormBorderStyle.None;
+        AutoScaleMode = AutoScaleMode.None;
+        StartPosition = FormStartPosition.Manual;
+        ShowInTaskbar = false;
+        GC.KeepAlive(Handle);   // created now, so the copier can hand shadows to this thread
+        copier = new Thread(Copy) { IsBackground = true, Name = "Taskbar icon copier" };
+        copier.Start();
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams p = base.CreateParams;
+            p.ExStyle |= WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+            return p;
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e) { }
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+
+    static bool Wanted { get { return Settings.GuideBar || Settings.IconShadows || Settings.TopShadow || Settings.LiftShadow; } }
+
+    // Shows the chosen looks over this taskbar, or nothing when none is chosen.
+    public void ShowOver(Rectangle taskbar)
+    {
+        if (!Wanted) { Pause(); return; }
+        if (taskbar != area || made != Settings.Version)
+        {
+            if (taskbar != area) { iconShade = null; recopy = true; }
+            area = taskbar;
+            made = Settings.Version;
+            Prepare();
+            Draw();
+        }
+        lock (gate)
+        {
+            Rectangle copy = Settings.IconShadows ? area : Rectangle.Empty;
+            if (copyArea != copy) { copyArea = copy; wake.Set(); }
+        }
+        if (!Visible) Show();
+        if (Native.GetWindow(bar, GW_HWNDNEXT) != Handle)
+            Native.SetWindowPos(Handle, bar, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    public void Pause()
+    {
+        lock (gate) copyArea = Rectangle.Empty;
+        if (Visible) Hide();
+    }
+
+    // A window came, went or was switched to: the taskbar's buttons change, so it is copied again soon.
+    public void Poke()
+    {
+        poked = Environment.TickCount;
+        wake.Set();
+    }
+
+    // How dark the shadow above the taskbar is (0-1), d rows above its top (1: the row just above it).
+    public double LiftAt(int d)
+    {
+        if (!Visible || d < 1 || d > above) return 0;
+        return LiftByte(d) / 255.0;
+    }
+
+    int LiftByte(int d) { return (int)Math.Round(255 * LiftDark * Square(1 - (d - 0.5) / above)); }
+
+    static double Square(double v) { return v * v; }
+
+    // What changes only with the settings or the taskbar's size: the guide bar and the shadows along the
+    // top of the taskbar and above it. The taskbar is 48 pixels tall at 100% scaling; sizes follow it.
+    void Prepare()
+    {
+        double scale = area.Height / 48.0;
+        above = Settings.LiftShadow ? Math.Max(4, (int)Math.Round(12 * scale)) : 0;
+        int width = area.Width, height = area.Height + above;
+        backdrop = new int[width * height];
+        canvas = new int[width * height];
+        glow = Settings.LightTaskbar();
+
+        for (int d = 1; d <= above; d++)
+            Fill(backdrop, (above - d) * width, width, LiftByte(d) << 24);
+
+        if (Settings.GuideBar)
+        {
+            Color color = Settings.GuideRgb();
+            double opacity = Settings.GuideOpacity / 100.0;
+            if (!Settings.GuideRounded)
+                for (int y = 0; y < area.Height; y++) Fill(backdrop, (above + y) * width, width, Premultiplied(color, opacity));
+            else
+            {
+                // A little in from every edge, with round ends.
+                double inX = 6 * scale, inY = 4 * scale, radius = Math.Min(8 * scale, area.Height / 2.0 - inY);
+                for (int y = 0; y < area.Height; y++)
+                    for (int x = 0; x < width; x++)
+                    {
+                        double cover = RoundedCover(x + 0.5, y + 0.5, inX, inY, width - inX, area.Height - inY, radius);
+                        if (cover > 0) backdrop[(above + y) * width + x] = Premultiplied(color, opacity * cover);
+                    }
+            }
+        }
+
+        if (Settings.TopShadow)
+        {
+            int rows = Math.Max(3, (int)Math.Round(10 * scale));
+            for (int y = 0; y < rows && y < area.Height; y++)
+            {
+                int shade = (int)Math.Round(255 * TopDark * Square(1 - (y + 0.5) / rows)) << 24;
+                for (int x = 0, i = (above + y) * width; x < width; x++, i++) backdrop[i] = Over(shade, backdrop[i]);
+            }
+        }
+    }
+
+    static void Fill(int[] pixels, int start, int count, int color)
+    {
+        for (int i = start; i < start + count; i++) pixels[i] = color;
+    }
+
+    static int Premultiplied(Color c, double opacity)
+    {
+        int a = (int)Math.Round(255 * opacity);
+        return (a << 24) | ((c.R * a + 127) / 255 << 16) | ((c.G * a + 127) / 255 << 8) | (c.B * a + 127) / 255;
+    }
+
+    // One premultiplied color over another.
+    static int Over(int top, int under)
+    {
+        int keep = 255 - ((top >> 24) & 255);
+        if (keep == 255) return under;
+        int a = ((top >> 24) & 255) + (((under >> 24) & 255) * keep + 127) / 255;
+        int r = ((top >> 16) & 255) + (((under >> 16) & 255) * keep + 127) / 255;
+        int g = ((top >> 8) & 255) + (((under >> 8) & 255) * keep + 127) / 255;
+        int b = (top & 255) + ((under & 255) * keep + 127) / 255;
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    // How much of the pixel centered on (x, y) a rounded rectangle covers, with smooth edges.
+    static double RoundedCover(double x, double y, double left, double top, double right, double bottom, double radius)
+    {
+        double qx = Math.Abs(x - (left + right) / 2) - ((right - left) / 2 - radius);
+        double qy = Math.Abs(y - (top + bottom) / 2) - ((bottom - top) / 2 - radius);
+        double outside = Math.Sqrt(Square(Math.Max(qx, 0)) + Square(Math.Max(qy, 0)));
+        double distance = outside + Math.Min(Math.Max(qx, qy), 0) - radius;
+        return Math.Max(0, Math.Min(1, 0.5 - distance));
+    }
+
+    // Puts the icons' shadows on the backdrop and hands the picture to Windows.
+    void Draw()
+    {
+        int width = area.Width, height = area.Height + above;
+        Array.Copy(backdrop, canvas, canvas.Length);
+        byte[] shade = iconShade;
+        if (Settings.IconShadows && shade != null && shade.Length == width * area.Height)
+        {
+            int strength = Settings.ShadowStrength;
+            for (int i = 0, j = above * width; i < shade.Length; i++, j++)
+            {
+                if (shade[i] == 0) continue;
+                int a = Math.Min(strength * 255 / 100, shade[i] * 2);   // strength: how dark it gets at most
+                canvas[j] = Over(glow ? a * 0x01010101 : a << 24, canvas[j]);
+            }
+        }
+
+        if (picture == IntPtr.Zero || pictureWidth != width || pictureHeight != height)
+        {
+            if (memory == IntPtr.Zero) memory = Native.CreateCompatibleDC(IntPtr.Zero);
+            var info = new Native.BITMAPINFOHEADER();
+            info.Size = Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
+            info.Width = width;
+            info.Height = -height;   // top row first
+            info.Planes = 1;
+            info.BitCount = 32;
+            IntPtr fresh = Native.CreateDIBSection(memory, ref info, 0, out pictureBits, IntPtr.Zero, 0);
+            if (fresh == IntPtr.Zero) return;
+            IntPtr old = Native.SelectObject(memory, fresh);
+            if (original == IntPtr.Zero) original = old; else Native.DeleteObject(old);
+            picture = fresh;
+            pictureWidth = width;
+            pictureHeight = height;
+        }
+        Marshal.Copy(canvas, 0, pictureBits, canvas.Length);
+        var at = new Native.POINT { X = area.Left, Y = area.Top - above };
+        var size = new Native.SIZE { CX = width, CY = height };
+        var from = new Native.POINT();
+        var blend = new Native.BLENDFUNCTION { BlendOp = 0 /* AC_SRC_OVER */, SourceConstantAlpha = 255, AlphaFormat = 1 /* AC_SRC_ALPHA */ };
+        Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref at, ref size, memory, ref from, 0, ref blend, 2 /* ULW_ALPHA */);
+    }
+
+    void OnShade(byte[] shade, Rectangle at)
+    {
+        if (IsDisposed || at != area) return;
+        iconShade = shade;
+        if (Visible && Settings.IconShadows) Draw();
+    }
+
+    // The copier thread.
+    void Copy()
+    {
+        IntPtr dc = Native.CreateCompatibleDC(IntPtr.Zero), bitmap = IntPtr.Zero, bits = IntPtr.Zero, first = IntPtr.Zero;
+        int width = 0, height = 0, next = 0, followUps = 0;
+        int[] pixels = null;
+        byte[] last = null;   // what cast a shadow in the last copy
+        while (running)
+        {
+            Rectangle at;
+            lock (gate) at = copyArea;
+            if (at.IsEmpty) { last = null; wake.WaitOne(); next = Environment.TickCount; continue; }
+            int wait = unchecked(next - Environment.TickCount);
+            if (wait > 0)
+            {
+                if (wake.WaitOne(wait))
+                {
+                    // Let the taskbar move its buttons first, then look a few times while they settle.
+                    if (unchecked(Environment.TickCount - poked) < 100) { next = poked + 120; followUps = 3; }
+                    else if (recopy) next = Environment.TickCount;
+                }
+                continue;
+            }
+
+            if (at.Width != width || at.Height != height)
+            {
+                var info = new Native.BITMAPINFOHEADER();
+                info.Size = Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
+                info.Width = at.Width;
+                info.Height = -at.Height;   // top row first
+                info.Planes = 1;
+                info.BitCount = 32;
+                IntPtr fresh = Native.CreateDIBSection(dc, ref info, 0, out bits, IntPtr.Zero, 0);
+                if (fresh == IntPtr.Zero) { next = Environment.TickCount + 2000; continue; }
+                IntPtr old = Native.SelectObject(dc, fresh);
+                if (first == IntPtr.Zero) first = old; else Native.DeleteObject(old);
+                bitmap = fresh;
+                width = at.Width;
+                height = at.Height;
+                pixels = new int[width * height];
+                last = null;
+            }
+            next = Environment.TickCount + (followUps > 0 ? 350 : Period(at));
+            if (followUps > 0) followUps--;
+            if (!Native.PrintWindow(bar, dc, PW_RENDERFULLCONTENT)) continue;
+            Native.GdiFlush();
+            Marshal.Copy(bits, pixels, 0, pixels.Length);
+            // Most copies differ only in a button's faint hover plate, or not at all: nothing to redo.
+            byte[] casting = Casting(pixels);
+            if (last != null && !recopy && Same(casting, last)) continue;
+            recopy = false;
+            last = casting;
+            byte[] shade = Soften(casting, width, height, height / 48.0);
+            try { BeginInvoke(new Action<byte[], Rectangle>(OnShade), shade, at); }
+            catch (InvalidOperationException) { break; }   // closing
+        }
+        if (first != IntPtr.Zero) Native.SelectObject(dc, first);
+        if (bitmap != IntPtr.Zero) Native.DeleteObject(bitmap);
+        Native.DeleteDC(dc);
+    }
+
+    // Time until the next copy: soon while the mouse is on the taskbar, a second while the PC is in use,
+    // a few seconds otherwise; and just after the clock's minute changes.
+    static int Period(Rectangle at)
+    {
+        Native.POINT p;
+        if (Native.GetCursorPos(out p) && at.Contains(p.X, p.Y)) return 400;
+        DateTime time = DateTime.Now;
+        int toMinute = 60200 - (time.Second * 1000 + time.Millisecond);
+        return Math.Min(Extension.IdleTime() < 60000 ? 1000 : 4000, toMinute);
+    }
+
+    // What casts a shadow, from the taskbar drawn on black: what is brighter than the button plates.
+    static byte[] Casting(int[] pixels)
+    {
+        var casting = new byte[pixels.Length];
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            int c = pixels[i];
+            int bright = Math.Max((c >> 16) & 255, Math.Max((c >> 8) & 255, c & 255));
+            if (bright > Plate) casting[i] = (byte)Math.Min(255, (bright - Plate) * 3);
+        }
+        return casting;
+    }
+
+    static bool Same(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    // The icons' shadow: what casts one, made a little bigger, softened, and moved down a little.
+    static byte[] Soften(byte[] casting, int width, int height, double scale)
+    {
+        var shade = (byte[])casting.Clone();
+        var spare = new byte[shade.Length];
+        Spread(shade, spare, width, height);
+        int soft = Math.Max(1, (int)Math.Round(2 * scale));
+        for (int pass = 0; pass < 2; pass++)
+        {
+            BlurRows(shade, spare, width, height, soft);
+            BlurColumns(spare, shade, width, height, soft);
+        }
+        int drop = Math.Max(1, (int)Math.Round(scale)) * width;
+        Array.Clear(spare, 0, drop);
+        Array.Copy(shade, 0, spare, drop, shade.Length - drop);
+        return spare;
+    }
+
+    // Each pixel becomes the brightest of itself and its 8 neighbours: one pixel bigger all round.
+    static void Spread(byte[] a, byte[] spare, int width, int height)
+    {
+        for (int y = 0; y < height; y++)
+            for (int x = 0, i = y * width; x < width; x++, i++)
+            {
+                byte m = a[i];
+                if (x > 0 && a[i - 1] > m) m = a[i - 1];
+                if (x < width - 1 && a[i + 1] > m) m = a[i + 1];
+                spare[i] = m;
+            }
+        for (int y = 0; y < height; y++)
+            for (int x = 0, i = y * width; x < width; x++, i++)
+            {
+                byte m = spare[i];
+                if (y > 0 && spare[i - width] > m) m = spare[i - width];
+                if (y < height - 1 && spare[i + width] > m) m = spare[i + width];
+                a[i] = m;
+            }
+    }
+
+    // The average of the pixels within r on either side, along rows and then along columns.
+    static void BlurRows(byte[] from, byte[] to, int width, int height, int r)
+    {
+        int size = 2 * r + 1;
+        for (int y = 0; y < height; y++)
+        {
+            int row = y * width, sum = 0;
+            for (int x = 0; x <= r && x < width; x++) sum += from[row + x];
+            for (int x = 0; x < width; x++)
+            {
+                to[row + x] = (byte)((sum + size / 2) / size);
+                if (x + r + 1 < width) sum += from[row + x + r + 1];
+                if (x - r >= 0) sum -= from[row + x - r];
+            }
+        }
+    }
+
+    static void BlurColumns(byte[] from, byte[] to, int width, int height, int r)
+    {
+        int size = 2 * r + 1;
+        for (int x = 0; x < width; x++)
+        {
+            int sum = 0;
+            for (int y = 0; y <= r && y < height; y++) sum += from[y * width + x];
+            for (int y = 0; y < height; y++)
+            {
+                to[y * width + x] = (byte)((sum + size / 2) / size);
+                if (y + r + 1 < height) sum += from[(y + r + 1) * width + x];
+                if (y - r >= 0) sum -= from[(y - r) * width + x];
+            }
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            running = false;
+            wake.Set();
+            copier.Join(1000);
         }
         if (original != IntPtr.Zero) Native.SelectObject(memory, original);
         if (picture != IntPtr.Zero) Native.DeleteObject(picture);
@@ -1745,7 +2369,7 @@ sealed class App : NativeWindow, IDisposable
     public const string WindowTitle = "TaskbarUnderlap.Host";
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunName = "TaskbarUnderlap";
-    const int WM_CLOSE = 0x10, WM_SETTINGCHANGE = 0x1A, WM_DISPLAYCHANGE = 0x7E;
+    const int WM_CLOSE = 0x10, WM_SETTINGCHANGE = 0x1A, WM_DISPLAYCHANGE = 0x7E, WM_DWMCOLORIZATIONCOLORCHANGED = 0x320;
     public const int WM_STARTED_AGAIN = 0x8001;   // WM_APP + 1: someone opened the program while it runs
     const int WM_CHECK_NOW = 0x8002;               // WM_APP + 2: a window was just changed here
     bool checkPosted;
@@ -1753,44 +2377,61 @@ sealed class App : NativeWindow, IDisposable
     const uint EVENT_SYSTEM_MINIMIZESTART = 0x16, EVENT_SYSTEM_MINIMIZEEND = 0x17;
     const uint EVENT_OBJECT_NAMECHANGE = 0x800C, WINEVENT_SKIPOWNPROCESS = 0x2;
 
-    // Time between checks: quick while the PC is in use, slower when nobody is scrolling.
-    const int InUse = 150, Watching = 750, Away = 2000;
+    // Time between checks: quick while the PC is in use, slower when nobody is scrolling. While a
+    // full-screen app covers the taskbar, often enough to come back soon after it ends, which a video
+    // can do with nobody touching the PC.
+    const int InUse = 150, FullScreen = 250, Watching = 750, Away = 2000;
 
     readonly uint taskbarCreated = Native.RegisterWindowMessage("TaskbarCreated");
     readonly NotifyIcon tray = new NotifyIcon();
     readonly System.Windows.Forms.Timer checkTimer = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer taskbarTimer = new System.Windows.Forms.Timer();
     readonly Dictionary<IntPtr, Extension> extensions = new Dictionary<IntPtr, Extension>();
-    readonly ToolStripMenuItem enabledItem = new ToolStripMenuItem("Extend apps under taskbar");
+    readonly ToolStripMenuItem settingsItem = new ToolStripMenuItem("Settings\u2026");
+    readonly ToolStripMenuItem enabledItem = new ToolStripMenuItem("Turned on");
     readonly ToolStripMenuItem startupItem = new ToolStripMenuItem("Start with Windows");
     readonly ToolStripMenuItem underItem = new ToolStripMenuItem("Apps shown under the taskbar");
+    readonly ContextMenuStrip appsMenu = new ContextMenuStrip();   // the same list, from the Settings window
     readonly Native.WinEventProc windowChanged, windowRenamed;
     readonly IntPtr[] hooks;
     readonly IntPtr iconHandle;
+    SettingsWindow settingsWindow;
     bool autoHide;
 
     public App()
     {
         CreateHandle(new CreateParams { Caption = WindowTitle });
 
-        enabledItem.Checked = true;
-        enabledItem.Click += delegate { SetEnabled(!enabledItem.Checked); };
+        settingsItem.Font = new Font(settingsItem.Font, FontStyle.Bold);   // what a double-click opens
+        settingsItem.Click += delegate { ShowSettings(); };
+        enabledItem.Click += delegate { SetEnabled(!Settings.On); };
         startupItem.Click += delegate { ToggleStartup(); };
         var exit = new ToolStripMenuItem("Exit");
         exit.Click += delegate { Application.ExitThread(); };
 
         var menu = new ContextMenuStrip();
-        underItem.DropDownItems.Add(new ToolStripMenuItem("…"));   // filled in when opened
-        underItem.DropDownOpening += delegate { FillUnderMenu(); };
-        menu.Items.AddRange(new ToolStripItem[] { enabledItem, underItem, startupItem, new ToolStripSeparator(), exit });
-        menu.Opening += delegate { startupItem.Checked = StartupCommand() == OwnCommand(); };
+        underItem.DropDownItems.Add(new ToolStripMenuItem("\u2026"));   // filled in when opened
+        underItem.DropDownOpening += delegate { FillApps(underItem.DropDownItems); };
+        menu.Items.AddRange(new ToolStripItem[] { settingsItem, new ToolStripSeparator(), enabledItem, underItem, startupItem,
+            new ToolStripSeparator(), exit });
+        menu.Opening += delegate
+        {
+            enabledItem.Checked = Settings.On;
+            underItem.Enabled = Settings.PagesUnder;
+            startupItem.Checked = StartsWithWindows();
+        };
 
         using (Bitmap image = DrawIcon()) iconHandle = image.GetHicon();
         tray.Icon = Icon.FromHandle(iconHandle);
         tray.Text = "Taskbar Underlap";
         tray.ContextMenuStrip = menu;
-        tray.DoubleClick += delegate { SetEnabled(!enabledItem.Checked); };
+        tray.DoubleClick += delegate { ShowSettings(); };
         tray.Visible = true;
+        Settings.Changed = delegate
+        {
+            foreach (Extension extension in extensions.Values) extension.Restyle();
+            CheckAll();
+        };
 
         // Monitors and Explorer restarts come with messages, but look now and then as well.
         taskbarTimer.Interval = 2000;
@@ -1804,6 +2445,7 @@ sealed class App : NativeWindow, IDisposable
         windowChanged = (hook, ev, hwnd, obj, child, thread, time) =>
         {
             if (obj != 0 || child != 0) return;   // OBJID_WINDOW, CHILDID_SELF
+            foreach (Extension extension in extensions.Values) extension.Poke();
             if (ev == EVENT_SYSTEM_MOVESIZESTART) { Underneath.MoveStarted(hwnd); return; }
             if (ev == EVENT_SYSTEM_MINIMIZESTART) { Underneath.Minimizing(hwnd); return; }
             Extension.LastWindowChange = Environment.TickCount;
@@ -1837,14 +2479,18 @@ sealed class App : NativeWindow, IDisposable
 
     void CheckAll()
     {
-        Underneath.On = !autoHide && enabledItem.Checked;
+        Underneath.On = !autoHide && Settings.On && Settings.PagesUnder;
         if (!Underneath.On) Underneath.ReleaseAll();
-        bool busy = false;
+        bool busy = false, covered = false;
         foreach (Extension extension in extensions.Values)
         {
             // An auto-hidden taskbar slides over the app itself, so there is nothing to extend.
-            if (autoHide || !enabledItem.Checked) extension.Pause();
-            else extension.Check();
+            if (autoHide || !Settings.On) extension.Pause();
+            else
+            {
+                extension.Check();
+                covered |= extension.Covered;
+            }
             busy |= extension.Busy;
         }
 
@@ -1853,7 +2499,7 @@ sealed class App : NativeWindow, IDisposable
         Native.GetLastInputInfo(ref input);
         int idle = unchecked(Environment.TickCount - input.Time);
         bool recent = unchecked(Environment.TickCount - Extension.LastWindowChange) < 2000;
-        int next = busy || recent || idle < 2000 ? InUse : idle < 60000 ? Watching : Away;
+        int next = busy || recent || idle < 2000 ? InUse : covered ? FullScreen : idle < 60000 ? Watching : Away;
         if (checkTimer.Interval != next) checkTimer.Interval = next;
     }
 
@@ -1870,15 +2516,35 @@ sealed class App : NativeWindow, IDisposable
 
     void SetEnabled(bool on)
     {
-        enabledItem.Checked = on;
-        CheckAll();
+        Settings.On = on;
+        Settings.Apply();
+        if (settingsWindow != null && !settingsWindow.IsDisposed) settingsWindow.Fill();
+    }
+
+    public void ShowSettings()
+    {
+        if (settingsWindow == null || settingsWindow.IsDisposed)
+            settingsWindow = new SettingsWindow(StartsWithWindows, ToggleStartup, ShowAppsMenu);
+        settingsWindow.Fill();
+        if (!settingsWindow.Visible) settingsWindow.Show();
+        if (settingsWindow.WindowState == FormWindowState.Minimized) settingsWindow.WindowState = FormWindowState.Normal;
+        settingsWindow.Activate();
+    }
+
+    // Opens the Settings window once the program is up and running.
+    public void ShowSettingsSoon() { Native.PostMessage(Handle, WM_STARTED_AGAIN, IntPtr.Zero, IntPtr.Zero); }
+
+    void ShowAppsMenu(Control button)
+    {
+        FillApps(appsMenu.Items);
+        appsMenu.Show(button, new Point(0, button.Height));
     }
 
     // The apps now along the bottom of the screen, and any chosen before. Checked ones are made full
     // size and show under the taskbar for real; the others stop above it and get the drawn extension.
-    void FillUnderMenu()
+    void FillApps(ToolStripItemCollection items)
     {
-        underItem.DropDownItems.Clear();
+        items.Clear();
         var names = new SortedDictionary<string, string>(StringComparer.CurrentCultureIgnoreCase);   // name shown -> program
         foreach (Extension extension in extensions.Values)
             foreach (IntPtr window in extension.Windows)
@@ -1890,13 +2556,13 @@ sealed class App : NativeWindow, IDisposable
             if (!names.ContainsValue(program)) names[program] = program;
 
         if (names.Count == 0)
-            underItem.DropDownItems.Add(new ToolStripMenuItem("Open an app full size to list it here") { Enabled = false });
+            items.Add(new ToolStripMenuItem("Open an app full size to list it here") { Enabled = false });
         foreach (KeyValuePair<string, string> pair in names)
         {
             string program = pair.Value;
             var item = new ToolStripMenuItem(pair.Key) { Checked = Underneath.Wants(program) };
             item.Click += delegate { Underneath.Choose(program, !Underneath.Wants(program)); CheckAll(); };
-            underItem.DropDownItems.Add(item);
+            items.Add(item);
         }
     }
 
@@ -1919,11 +2585,13 @@ sealed class App : NativeWindow, IDisposable
             return key == null ? null : key.GetValue(RunName) as string;
     }
 
+    static bool StartsWithWindows() { return StartupCommand() == OwnCommand(); }
+
     static void ToggleStartup()
     {
         using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKey))
         {
-            if (StartupCommand() == OwnCommand()) key.DeleteValue(RunName, false);
+            if (StartsWithWindows()) key.DeleteValue(RunName, false);
             else key.SetValue(RunName, OwnCommand());
         }
     }
@@ -1945,18 +2613,17 @@ sealed class App : NativeWindow, IDisposable
     {
         if (m.Msg == WM_CLOSE) { Application.ExitThread(); return; }
         if (m.Msg == WM_CHECK_NOW) { checkPosted = false; CheckAll(); return; }
-        if (m.Msg == WM_STARTED_AGAIN)
-        {
-            tray.ShowBalloonTip(4000, "Taskbar Underlap is running",
-                "Right-click its blue icon next to the clock to turn it off, change startup, or exit.", ToolTipIcon.Info);
-            return;
-        }
+        if (m.Msg == WM_STARTED_AGAIN) { ShowSettings(); return; }   // opened again from a shortcut
         base.WndProc(ref m);
+        // Windows' theme or accent color may have changed: the guide bar and shadows use them.
+        if (m.Msg == WM_SETTINGCHANGE || m.Msg == WM_DWMCOLORIZATIONCOLORCHANGED) Settings.Touch();
         if (m.Msg == WM_SETTINGCHANGE || m.Msg == WM_DISPLAYCHANGE || m.Msg == (int)taskbarCreated) MatchTaskbars();
     }
 
     public void Dispose()
     {
+        if (settingsWindow != null) settingsWindow.Dispose();
+        Settings.Changed = null;
         Underneath.On = false;
         Underneath.Changed = null;
         Underneath.ReleaseAll();   // full-size windows are maximized again
@@ -1969,6 +2636,235 @@ sealed class App : NativeWindow, IDisposable
         tray.Dispose();
         Native.DestroyIcon(iconHandle);
         DestroyHandle();
+    }
+}
+
+// The Settings window. Every change shows at once and is saved; there is nothing to confirm.
+sealed class SettingsWindow : Form
+{
+    readonly CheckBox on = Box("Turn on Taskbar Underlap");
+    readonly CheckBox startup = Box("Start with Windows");
+    readonly CheckBox pages = Box("Show web pages under the taskbar");
+    readonly Button apps = new Button { Text = "Choose apps\u2026", AutoSize = true };
+    readonly CheckBox colors = Box("Continue the colors of other apps");
+    readonly ComboBox darken = Choice(Settings.DarkenNames);
+    readonly CheckBox guide = Box("Show a guide bar behind the taskbar icons");
+    readonly Label colorCaption = Caption("Color:");
+    readonly ComboBox color = Choice(Settings.ColorNames);
+    readonly Label opacityCaption = Caption("Opacity:");
+    readonly TrackBar opacity = Slider(10, 90);
+    readonly Label opacityValue = Value();
+    readonly CheckBox rounded = Box("Rounded, with a small gap around it");
+    readonly CheckBox shadows = Box("Behind the taskbar icons and text");
+    readonly Label strengthCaption = Caption("Strength:");
+    readonly TrackBar strength = Slider(20, 100);
+    readonly Label strengthValue = Value();
+    readonly CheckBox top = Box("Along the top of the taskbar");
+    readonly CheckBox lift = Box("Above the taskbar, over the app");
+    readonly Func<bool> startsWithWindows;
+    readonly Action toggleStartup;
+    bool filling;   // the controls are being set from the settings, not by the user
+
+    public SettingsWindow(Func<bool> startsWithWindows, Action toggleStartup, Action<Control> chooseApps)
+    {
+        this.startsWithWindows = startsWithWindows;
+        this.toggleStartup = toggleStartup;
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Font = SystemFonts.MessageBoxFont;
+        Text = "Taskbar Underlap settings";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+
+        var title = new Label { Text = "Taskbar Underlap", AutoSize = true, Font = new Font(Font.FontFamily, 13F), Margin = new Padding(0, 0, 0, 2) };
+        var reset = new Button { Text = "Reset to defaults", AutoSize = true, Anchor = AnchorStyles.Left };
+        var close = new Button { Text = "Close", AutoSize = true, Anchor = AnchorStyles.Right };
+        var buttons = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 10, 0, 0) };
+        buttons.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        buttons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        buttons.Controls.Add(reset);
+        buttons.Controls.Add(close);
+
+        // Two columns: what is under the taskbar on the left, how the taskbar looks on the right.
+        var left = Column(
+            Group("General", on, startup),
+            Group("Under the taskbar",
+                Grid(0, new Control[] { pages, apps }),
+                Note("Maximized browsers are made as big as the screen, so the page itself shows through the clear taskbar.", 20),
+                colors,
+                Note("Other apps stop above the taskbar, and their background color carries on under it.", 20),
+                Grid(0, new Control[] { Caption("Darken behind white pages:"), darken }),
+                Note("Keeps the taskbar's white icons readable over white apps and pages.", 0)));
+        var right = Column(
+            Group("Guide bar",
+                guide,
+                Note("A see-through bar behind the taskbar, for when you'd rather the icons didn't float over the page.", 20),
+                Grid(20, new Control[] { colorCaption, color }, new Control[] { opacityCaption, opacity, opacityValue }),
+                Grid(20, new Control[] { rounded })),
+            Group("Shadows",
+                shadows,
+                Grid(20, new Control[] { strengthCaption, strength, strengthValue }),
+                top,
+                lift,
+                Note("A soft shadow over the bottom of the app, as if the taskbar floated above it.", 20)));
+        var root = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(14, 10, 14, 12) };
+        root.Controls.Add(title);
+        root.SetColumnSpan(title, 2);
+        Label subtitle = Note("Changes show right away and are kept.", 0);
+        root.Controls.Add(subtitle);
+        root.SetColumnSpan(subtitle, 2);
+        left.Margin = new Padding(0, 0, 8, 0);
+        root.Controls.Add(left);
+        root.Controls.Add(right);
+        root.Controls.Add(buttons);
+        root.SetColumnSpan(buttons, 2);
+        Controls.Add(root);
+        AcceptButton = close;
+        CancelButton = close;
+
+        on.CheckedChanged += delegate { Change(() => Settings.On = on.Checked); };
+        startup.CheckedChanged += delegate { if (!filling && startup.Checked != startsWithWindows()) toggleStartup(); };
+        pages.CheckedChanged += delegate { Change(() => Settings.PagesUnder = pages.Checked); };
+        apps.Click += delegate { chooseApps(apps); };
+        colors.CheckedChanged += delegate { Change(() => Settings.ContinueColors = colors.Checked); };
+        darken.SelectedIndexChanged += delegate { Change(() => Settings.Darken = Settings.DarkenLevels[Math.Max(0, darken.SelectedIndex)]); };
+        guide.CheckedChanged += delegate { Change(() => Settings.GuideBar = guide.Checked); };
+        color.SelectedIndexChanged += delegate { Change(() => Settings.GuideColor = Math.Max(0, color.SelectedIndex)); };
+        opacity.ValueChanged += delegate
+        {
+            opacityValue.Text = opacity.Value + "%";
+            Change(() => Settings.GuideOpacity = opacity.Value);
+        };
+        rounded.CheckedChanged += delegate { Change(() => Settings.GuideRounded = rounded.Checked); };
+        shadows.CheckedChanged += delegate { Change(() => Settings.IconShadows = shadows.Checked); };
+        strength.ValueChanged += delegate
+        {
+            strengthValue.Text = strength.Value + "%";
+            Change(() => Settings.ShadowStrength = strength.Value);
+        };
+        top.CheckedChanged += delegate { Change(() => Settings.TopShadow = top.Checked); };
+        lift.CheckedChanged += delegate { Change(() => Settings.LiftShadow = lift.Checked); };
+        reset.Click += delegate
+        {
+            Settings.Defaults();
+            Settings.Apply();
+            Fill();
+        };
+        close.Click += delegate { Close(); };
+        ResumeLayout();
+    }
+
+    // Sets every control from the settings.
+    public void Fill()
+    {
+        filling = true;
+        on.Checked = Settings.On;
+        startup.Checked = startsWithWindows();
+        pages.Checked = Settings.PagesUnder;
+        colors.Checked = Settings.ContinueColors;
+        darken.SelectedIndex = Nearest(Settings.DarkenLevels, Settings.Darken);
+        guide.Checked = Settings.GuideBar;
+        color.SelectedIndex = Settings.GuideColor;
+        opacity.Value = Math.Max(opacity.Minimum, Math.Min(opacity.Maximum, Settings.GuideOpacity));
+        opacityValue.Text = opacity.Value + "%";
+        rounded.Checked = Settings.GuideRounded;
+        shadows.Checked = Settings.IconShadows;
+        strength.Value = Math.Max(strength.Minimum, Math.Min(strength.Maximum, Settings.ShadowStrength));
+        strengthValue.Text = strength.Value + "%";
+        top.Checked = Settings.TopShadow;
+        lift.Checked = Settings.LiftShadow;
+        filling = false;
+        EnableParts();
+    }
+
+    void Change(Action change)
+    {
+        if (filling) return;
+        change();
+        Settings.Apply();
+        EnableParts();
+    }
+
+    // The options that only matter while the one above them is on.
+    void EnableParts()
+    {
+        apps.Enabled = pages.Checked;
+        foreach (Control part in new Control[] { colorCaption, color, opacityCaption, opacity, opacityValue, rounded }) part.Enabled = guide.Checked;
+        foreach (Control part in new Control[] { strengthCaption, strength, strengthValue }) part.Enabled = shadows.Checked;
+    }
+
+    static int Nearest(int[] levels, int value)
+    {
+        int best = 0;
+        for (int i = 1; i < levels.Length; i++)
+            if (Math.Abs(levels[i] - value) < Math.Abs(levels[best] - value)) best = i;
+        return best;
+    }
+
+    static CheckBox Box(string text) { return new CheckBox { Text = text, AutoSize = true, Margin = new Padding(3, 3, 3, 1) }; }
+
+    static ComboBox Choice(string[] names)
+    {
+        var box = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
+        box.Items.AddRange(names);
+        return box;
+    }
+
+    static TrackBar Slider(int min, int max)
+    {
+        return new TrackBar { Minimum = min, Maximum = max, SmallChange = 5, LargeChange = 10, TickStyle = TickStyle.None,
+            AutoSize = false, Width = 160, Height = 26 };
+    }
+
+    static Label Value() { return new Label { AutoSize = true, Text = "100%", MinimumSize = new Size(40, 0) }; }
+
+    static Label Caption(string text) { return new Label { Text = text, AutoSize = true }; }
+
+    // Gray words under an option, saying what it does.
+    static Label Note(string text, int indent)
+    {
+        return new Label { Text = text, AutoSize = true, MaximumSize = new Size(360, 0), ForeColor = SystemColors.GrayText,
+            Margin = new Padding(3 + indent, 0, 3, 6) };
+    }
+
+    // Rows of controls side by side, such as a label and its choice, lined up in columns and on their middles.
+    static TableLayoutPanel Grid(int indent, params Control[][] rows)
+    {
+        int columns = 0;
+        foreach (Control[] row in rows) columns = Math.Max(columns, row.Length);
+        var grid = new TableLayoutPanel { ColumnCount = columns, RowCount = rows.Length, AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(indent, 0, 0, 0) };
+        for (int r = 0; r < rows.Length; r++)
+            for (int c = 0; c < rows[r].Length; c++)
+            {
+                rows[r][c].Anchor = AnchorStyles.Left;
+                grid.Controls.Add(rows[r][c], c, r);
+            }
+        return grid;
+    }
+
+    // Boxes of options one under the other, all as wide as the widest.
+    static TableLayoutPanel Column(params Control[] boxes)
+    {
+        var column = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Fill, Margin = new Padding(0) };
+        foreach (Control box in boxes) column.Controls.Add(box);
+        return column;
+    }
+
+    // A box of options, one under the other.
+    static GroupBox Group(string title, params Control[] rows)
+    {
+        var list = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Fill };
+        foreach (Control row in rows) list.Controls.Add(row);
+        var box = new GroupBox { Text = title, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Fill,
+            Padding = new Padding(8, 6, 8, 6), Margin = new Padding(0, 8, 0, 0) };
+        box.Controls.Add(list);
+        return box;
     }
 }
 
@@ -1990,13 +2886,26 @@ static class Program
         {
             if (!first)
             {
-                // Opened from a shortcut while already running: say so, rather than doing nothing.
+                // Opened from a shortcut while already running: the running copy shows its Settings window.
                 IntPtr running = Native.FindWindow(null, App.WindowTitle);
-                if (running != IntPtr.Zero) Native.PostMessage(running, App.WM_STARTED_AGAIN, IntPtr.Zero, IntPtr.Zero);
+                if (running != IntPtr.Zero)
+                {
+                    uint process;
+                    Native.GetWindowThreadProcessId(running, out process);
+                    Native.AllowSetForegroundWindow(process);   // so that window can come to the front
+                    Native.PostMessage(running, App.WM_STARTED_AGAIN, IntPtr.Zero, IntPtr.Zero);
+                }
                 return;
             }
             Application.EnableVisualStyles();
-            using (new App()) Application.Run();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Settings.Load();
+            using (var app = new App())
+            {
+                // The shortcuts open it with its Settings window; starting with Windows, it stays in the tray.
+                if (Array.IndexOf(args, "--settings") >= 0) app.ShowSettingsSoon();
+                Application.Run();
+            }
             GC.KeepAlive(mutex);
         }
     }

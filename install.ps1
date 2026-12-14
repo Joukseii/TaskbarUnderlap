@@ -23,11 +23,13 @@ Unblock-File $exe
 Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name TaskbarUnderlap -Value "`"$exe`""
 "TaskbarUnderlap installed to $exe and set to start with Windows."
 
-# Shortcuts in the Start menu (so searching for "Taskbar Underlap" finds it) and on the desktop.
+# Shortcuts in the Start menu (so searching for "Taskbar Underlap" finds it) and on the desktop. They open
+# its Settings window, starting it first if it isn't running.
 $shell = New-Object -ComObject WScript.Shell
 foreach ($folder in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) {
     $link = $shell.CreateShortcut((Join-Path $folder 'Taskbar Underlap.lnk'))
     $link.TargetPath = $exe
+    $link.Arguments = '--settings'
     $link.WorkingDirectory = $target
     $link.Description = 'Continues apps under a see-through taskbar'
     $link.Save()
@@ -44,5 +46,5 @@ if (Test-Path $task) {
     "TranslucentTB (Microsoft Store version) was not found. Install it and set its taskbar to Clear: see the README."
 }
 
-Start-Process $exe
-"TaskbarUnderlap is running: look for its blue icon next to the clock."
+Start-Process $exe -ArgumentList '--settings'
+"TaskbarUnderlap is running, with its Settings window open. Its blue icon is next to the clock."
