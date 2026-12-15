@@ -46,13 +46,17 @@ work a little differently from a maximized window:
 
 - Its maximize button shows a single square instead of the restore icon. Clicking it gives the window its normal
   size back, the same as restore would. **Win+Down** does the same, and **Win+Up** keeps it full size.
-- Dragging the tab strip moves the whole window. When you let go, it takes its normal size where you dropped it.
-  A tiny drag leaves it full size.
+- Dragging the tab strip, or the small gap above the tabs at the very top of the screen, moves the whole window.
+  It keeps its full size while you drag, and when you let go it takes its normal size where you dropped it. A tiny
+  drag leaves it full size. A double-click on the gap gives it its normal size back, and a right-click on it opens
+  the window menu, as on a maximized window.
 - Anything a web page keeps pinned to the bottom of the window (some chat boxes, cookie banners, and the link
   address that shows in the bottom corner) sits behind the taskbar. When a site needs it, restore the window, or
   untick the browser in the tray menu.
-- The tabs sit at the very top of the screen, a few pixels higher than in a maximized window, which keeps a small
-  gap above them.
+- The whole window sits one pixel higher than a maximized one, which hides the thin line a browser draws along the
+  top of a normal window. Everything else at the top looks the same as when maximized.
+- The very top row of the screen above the minimize, maximize and close buttons doesn't light them up when you point
+  at it, though clicking there still works. The buttons light up from the next row down.
 
 When TaskbarUnderlap exits or is turned off, or **Show web pages under the taskbar** is turned off in Settings,
 full-size windows are maximized again, with their normal size kept.
@@ -146,13 +150,21 @@ This also removes its settings from the registry (`HKCU\Software\TaskbarUnderlap
 
 **Full-size windows.** When a browser window is maximized, TaskbarUnderlap restores it at once to a normal window
 exactly the size of the screen, with square corners and no border, so it looks maximized but also covers the space
-behind the taskbar. The thin resize edges a browser keeps inside a normal window, along its top and left side, are
-placed just past the screen's edges, so the very top of the screen picks tabs and drags the window, and the left
-edge is the page, as on a maximized window, instead of resizing it. Windows doesn't treat it as a full-screen app:
-the taskbar stays on top of it and notifications still show. A snapped window that ends at the taskbar is made
-taller by the taskbar's height. Only the windows' size and position are changed, the same way you could by
-dragging their edges. Nothing is injected into the browser, and no system settings are changed. Each browser's
-normal size is remembered in the registry, under `HKCU\Software\TaskbarUnderlap`, so restore gives it back.
+behind the taskbar. The thin resize edge a browser keeps inside a normal window along its left side is placed just
+past the screen's edge, so the left edge is the page, as on a maximized window, instead of resizing it. At the top,
+only the 1-pixel line a browser draws there goes past the screen's edge, so the tabs sit exactly where they do on a
+maximized window, with the same small gap above them. That gap is the window's top resize edge, so an invisible
+window covers it. It's drawn at 1/255 opacity, which leaves every pixel's color as it is but still takes the mouse.
+It acts as a maximized window's title bar: the normal pointer, drag to move, double-click to restore, right-click
+for the window menu, and the very top row above the minimize, maximize and close buttons clicks them. It stays just
+above the browser window, so a window in front of the browser stays in front of it too. Windows only starts a
+window's move when that window's own thread saw the mouse button go down, so to start a drag, TaskbarUnderlap
+shares its input state with the browser's thread until the move has begun. Windows doesn't treat a full-size
+window as a full-screen app: the taskbar stays on top of it and notifications still show. A snapped window that ends
+at the taskbar is made taller by the taskbar's height. Only the windows' size and position are changed, the same way
+you could by dragging their edges, and the strip sends the browser only the commands its own title bar would.
+Nothing is injected into the browser, and no system settings are changed. Each browser's normal size is remembered
+in the registry, under `HKCU\Software\TaskbarUnderlap`, so restore gives it back.
 
 **Continued colors.** A small transparent window sits directly underneath the taskbar, above the apps. It copies the
 last few pixel rows of whatever is just above the taskbar and stretches them down to the bottom of the screen.

@@ -128,6 +128,20 @@ static class Native
     [DllImport("shell32.dll")] public static extern IntPtr SHAppBarMessage(uint msg, ref APPBARDATA data);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint process);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr SetCapture(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetLastActivePopup(IntPtr hwnd);
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    static extern int DwmGetWindowAttributeInt(IntPtr hwnd, int attribute, out int value, int size);
+
+    // Hidden by Windows without being minimized: on another virtual desktop, for one.
+    public static bool Cloaked(IntPtr hwnd)
+    {
+        int cloaked;
+        return DwmGetWindowAttributeInt(hwnd, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0;
+    }
 
     // Snapped into half, a third or a quarter of the screen. Windows 10 before 2019 cannot tell.
     static bool noArranged;
@@ -281,10 +295,13 @@ static class Settings
 // Windows holds a maximized window to the screen minus the taskbar, and getting around that stalls
 // every program for up to a second each time. So a maximized window of such an app is made a normal
 // window as big as the whole screen instead ("full size"), with square corners and no border, so it
-// looks maximized. The thin resize edges a browser keeps inside its window, along its top and left side,
-// go just past the screen's edges, so the top of the screen is its tabs and title bar, as on a maximized
-// window, and the left edge is the page. Its restore size is kept here, and it behaves as a maximized
-// window would:
+// looks maximized. A browser draws a normal window a little differently at the top: a 1-pixel line
+// along it, which goes just past the screen's top edge here, and below that a thin resize edge where a
+// maximized window has the small gap above its tabs. That edge stays, so the tabs sit where they do on
+// a maximized window, with an invisible strip over it that makes it act as a maximized window's title
+// bar instead of resizing the window (see TopStrip). The thin resize edge along its left side goes just
+// past the screen's edge, so the left edge is the page. Its restore size is kept here, and it behaves
+// as a maximized window would:
 //  - its maximize button, or a double-click on its title bar, gives it its restore size back;
 //  - Win+Down restores it; Win+Up leaves it full size;
 //  - dragged by its title bar, it is full size while dragged, and takes its restore size where it is
@@ -305,6 +322,7 @@ static class Underneath
     const int WS_CHILD = 0x40000000, WS_THICKFRAME = 0x40000, WS_EX_TOOLWINDOW = 0x80;
     const int Settle = 300;   // ms at most that a window made bigger here may take to draw its new part
     const int MaxEdge = 40;   // rows or columns at most that a window's own resize edge inside it is taken to be
+    const int TopLine = 1;    // rows along a browser's top put above the screen: the line it draws along a normal window's top
     static readonly HashSet<string> Browsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe", "zen.exe",
@@ -320,6 +338,7 @@ static class Underneath
         public Native.RECT Normal;   // full size: the size it is restored to
         public int Grow;             // snapped: how much taller it was made
         public int Since;            // when it was last made so
+        public TopStrip Strip;       // full size: the invisible strip over its top resize edge
         public int WinDown;          // when Win+Down started to minimize it; 0 if not
         public Native.RECT Seen;     // its rectangle when last looked at
         public int Tries, TriesSince, RestSince;
@@ -417,6 +436,7 @@ static class Underneath
         made.TryGetValue(hwnd, out m);
         if (Native.IsIconic(hwnd))
         {
+            if (m != null) HideStrip(m);
             // Win+Down: a maximized window would be restored, not minimized.
             if (m != null && m.Full && m.Holding && m.WinDown != 0 && unchecked(Environment.TickCount - m.WinDown) < 1500)
             {
@@ -436,8 +456,10 @@ static class Underneath
                 return;
             }
             Native.RECT r;
-            if (!Native.GetWindowRect(hwnd, out r) || Same(r, m.Rect)) return;
+            if (!Native.GetWindowRect(hwnd, out r)) return;
+            if (Same(r, m.Rect)) { KeepStrip(hwnd, m); return; }
             m.Holding = false;   // moved, resized, snapped, or put in full screen by the app
+            HideStrip(m);
             if (m.Full) Square(hwnd, false);
         }
         if (Dragged(hwnd) || !Candidate(hwnd)) return;
@@ -502,6 +524,7 @@ static class Underneath
             m.Since = now;
         }
         finally { changing = false; }
+        ShowStrip(hwnd, m, screen);
         Done();
     }
 
@@ -524,6 +547,7 @@ static class Underneath
             m.Since = now;
         }
         finally { changing = false; }
+        ShowStrip(hwnd, m, screen);
         Done();
     }
 
@@ -563,6 +587,7 @@ static class Underneath
         }
         finally { changing = false; }
         m.Holding = false;
+        HideStrip(m);
         Done();
     }
 
@@ -575,7 +600,16 @@ static class Underneath
         if (Native.IsIconic(hwnd)) Look(hwnd);   // already minimized: its size change may have come first
     }
 
-    public static void MoveStarted(IntPtr hwnd) { moving = hwnd; movingSince = Environment.TickCount; }
+    public static void MoveStarted(IntPtr hwnd)
+    {
+        moving = hwnd;
+        movingSince = Environment.TickCount;
+        Made m;
+        if (made.TryGetValue(hwnd, out m) && m.Strip != null) m.Strip.MoveStarted();
+    }
+
+    // True while the window is being dragged or resized by its edges.
+    public static bool Moving(IntPtr hwnd) { return Dragged(hwnd); }
 
     // Left alone while being dragged. A missed end of a drag is not waited for forever.
     static bool Dragged(IntPtr hwnd) { return hwnd == moving && unchecked(Environment.TickCount - movingSince) < 60000; }
@@ -594,7 +628,7 @@ static class Underneath
         Made m;
         made.TryGetValue(hwnd, out m);
         int[] e = EdgesOf(hwnd);
-        if (Math.Abs(dx + e[0]) <= 8 && Math.Abs(dy + e[1]) <= 8) { Adopt(hwnd, m, screen); return; }
+        if (Math.Abs(dx + e[0]) <= 8 && Math.Abs(dy + Lift(e)) <= 8) { Adopt(hwnd, m, screen); return; }
 
         Native.RECT normal = m != null && m.Full && !Empty(m.Normal) ? m.Normal : RestoreSize(hwnd, screen);
         Native.RECT r;
@@ -612,7 +646,7 @@ static class Underneath
             Square(hwnd, false);
         }
         finally { changing = false; }
-        if (m != null) m.Holding = false;
+        if (m != null) { m.Holding = false; HideStrip(m); }
         Done();
     }
 
@@ -631,7 +665,7 @@ static class Underneath
     }
 
     // The window rectangle whose visible frame is the whole screen, from the program's resize borders,
-    // with its own resize edges just past the screen's edges (see Fit).
+    // with its own resize edges along its sides and its top line just past the screen's edges (see Fit).
     static Native.RECT Cover(IntPtr hwnd, Native.MONITORINFO screen)
     {
         int[] b;
@@ -645,13 +679,14 @@ static class Underneath
         }
         Native.RECT all = screen.Monitor;
         int[] e = EdgesOf(hwnd);
-        return new Native.RECT { L = all.L - b[0] - e[0], T = all.T - b[1] - e[1], R = all.R + b[2] + e[2], B = all.B + b[3] };
+        return new Native.RECT { L = all.L - b[0] - e[0], T = all.T - b[1] - Lift(e), R = all.R + b[2] + e[2], B = all.B + b[3] };
     }
 
     // Puts a normal window exactly where its visible frame is the whole screen, and notes its borders.
-    // The resize edges a browser keeps inside its window go just past the screen's edges: the top of the
-    // screen then picks its tabs or drags it, and the left edge is the page, as on a maximized window,
-    // instead of resizing it.
+    // The resize edges a browser keeps inside its window along its sides go just past the screen's
+    // edges, so the left edge is the page, as on a maximized window, instead of resizing it. At the top
+    // only the 1-pixel line it draws there goes past the screen's edge: the resize edge below it shows as
+    // the gap above its tabs a maximized window has, and the strip over it keeps it from resizing.
     static void Fit(IntPtr hwnd, Native.MONITORINFO screen)
     {
         Native.RECT r, frame = Native.Frame(hwnd);
@@ -661,7 +696,7 @@ static class Underneath
         int[] e = InnerEdges(hwnd, frame);
         if (e != null) edges[ProgramOf(hwnd)] = e; else e = EdgesOf(hwnd);   // no answer: as last time
         Native.RECT all = screen.Monitor;
-        var want = new Native.RECT { L = all.L - e[0], T = all.T - e[1], R = all.R + e[2], B = all.B };
+        var want = new Native.RECT { L = all.L - e[0], T = all.T - Lift(e), R = all.R + e[2], B = all.B };
         if (Same(frame, want)) return;
         Native.SetWindowPos(hwnd, IntPtr.Zero, want.L - b[0], want.T - b[1],
             want.R - want.L + b[0] + b[2], want.B - want.T + b[1] + b[3], Resize);
@@ -696,6 +731,60 @@ static class Underneath
             if (what != a && what != b && what != c) return i;
         }
         return 0;
+    }
+
+    // The rows of the window's top put above the screen: its 1-pixel top line, if it has a resize edge
+    // along its top (see Fit).
+    static int Lift(int[] e) { return Math.Min(e[1], TopLine); }
+
+    // The invisible strip over a full-size window's top resize edge (see TopStrip): measured whenever the
+    // window is made full size, and shown while the window stays as made here.
+    static void ShowStrip(IntPtr hwnd, Made m, Native.MONITORINFO screen)
+    {
+        int[] e = EdgesOf(hwnd);
+        int rows = e[1] - Lift(e);
+        if (!m.Holding || rows <= 0) { DropStrip(m); return; }
+        var area = new Native.RECT { L = screen.Monitor.L, T = screen.Monitor.T, R = screen.Monitor.R, B = screen.Monitor.T + rows };
+        if (m.Strip == null) m.Strip = new TopStrip(hwnd);
+        m.Strip.Measure(area);
+        KeepStrip(hwnd, m);
+    }
+
+    // Shows a full-size window's strip just above it while the window is on the screen as made here;
+    // hides it otherwise.
+    static void KeepStrip(IntPtr hwnd, Made m)
+    {
+        if (m.Strip == null) return;
+        Native.RECT r;
+        if (On && m.Full && m.Holding && Native.IsWindowVisible(hwnd) && !Native.IsIconic(hwnd) && !Native.Cloaked(hwnd)
+            && Native.GetWindowRect(hwnd, out r) && Same(r, m.Rect))
+            m.Strip.Keep();
+        else m.Strip.Hide();
+    }
+
+    // Keeps every strip just above its window: after switching windows, a window put in front of
+    // another, or a move to another virtual desktop.
+    public static void KeepStrips()
+    {
+        foreach (KeyValuePair<IntPtr, Made> pair in made) KeepStrip(pair.Key, pair.Value);
+    }
+
+    static void HideStrip(Made m) { if (m.Strip != null) m.Strip.Hide(); }
+
+    static void DropStrip(Made m)
+    {
+        if (m.Strip == null) return;
+        m.Strip.Dispose();
+        m.Strip = null;
+    }
+
+    // A double-click on the gap above a full-size window's tabs, or its maximize button there: what that
+    // does on a maximized window.
+    public static void RestoreFromStrip(IntPtr hwnd)
+    {
+        Made m;
+        if (!On || changing || !made.TryGetValue(hwnd, out m) || !m.Full || !m.Holding) return;
+        RestoreDown(hwnd, m, SW_SHOWNORMAL);
     }
 
     // The program's resize edges inside its window, as last asked: left, top, right.
@@ -893,6 +982,7 @@ static class Underneath
         {
             if (!which(pair.Key)) continue;
             made.Remove(pair.Key);
+            DropStrip(pair.Value);
             any = true;
             IntPtr hwnd = pair.Key;
             Made m = pair.Value;
@@ -944,10 +1034,386 @@ static class Underneath
     static void Forget()
     {
         foreach (IntPtr hwnd in new List<IntPtr>(made.Keys))
-            if (!Native.IsWindow(hwnd)) made.Remove(hwnd);
+            if (!Native.IsWindow(hwnd)) { DropStrip(made[hwnd]); made.Remove(hwnd); }
     }
 
     static bool Same(Native.RECT a, Native.RECT b) { return a.L == b.L && a.T == b.T && a.R == b.R && a.B == b.B; }
+}
+
+// An invisible window over the thin resize edge a full-size browser window keeps along its top, which
+// shows as the small gap above its tabs (see Underneath). Over it, the gap acts as a maximized window's
+// title bar: the normal pointer, a drag moves the window (which then takes its restore size where it is
+// let go), a double-click gives it its restore size back, and a right-click opens its window menu. Over
+// its minimize, maximize and close buttons, which reach the top of the screen on a maximized window, it
+// acts as those buttons. It catches the mouse only where the window would resize (drawn at 1/255 there,
+// which shows no difference, and fully see-through elsewhere), and stays just above its window, so any
+// window in front of the browser is in front of it too.
+sealed class TopStrip : NativeWindow, IDisposable
+{
+    const int WS_POPUP = unchecked((int)0x80000000), WS_EX_TOPMOST = 0x8, WS_EX_TOOLWINDOW = 0x80;
+    const int WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000;
+    const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40;
+    const uint SWP_HIDEWINDOW = 0x80, SWP_NOOWNERZORDER = 0x200, GW_HWNDPREV = 3;
+    const int WM_SETCURSOR = 0x20, WM_MOUSEACTIVATE = 0x21, WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201;
+    const int WM_LBUTTONUP = 0x202, WM_RBUTTONUP = 0x205, WM_CAPTURECHANGED = 0x215, MA_NOACTIVATE = 3;
+    const uint WM_SYSCOMMAND = 0x112, WM_CANCELMODE = 0x1F;
+    const uint WM_SYSMENU = 0x313;   // opens a window's menu at a point, as Shift+right-click on its taskbar button does
+    const int SC_DRAGMOVE = 0xF012;  // a move by the title bar, following the mouse
+    const int SC_MINIMIZE = 0xF020, SC_CLOSE = 0xF060, HTMINBUTTON = 8, HTMAXBUTTON = 9, HTCLOSE = 20;
+
+    public readonly IntPtr Window;   // the browser window it is over
+    Native.RECT area;                // where it is on the screen: across the screen, over the window's top resize edge
+    int[] from, to;                  // per row: the columns where the window would resize, which it catches
+    bool measured, shown;
+    int measuredAt;                  // when last measured, so one that did not answer is not asked again at once
+    bool pressing;                   // pressed on it as on a title bar: moving the mouse moves the window
+    Point pressAt;
+    int pressButton;                 // pressed above one of the window's own buttons: which one
+    int lastPress;                   // when it was pressed before, for a double-click
+    Point lastPressAt;
+    readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();   // see Watch
+    int watchSince, upSince;
+    bool moveStarted, letGoSent, calledOff;
+    uint sharedWith;                 // the browser's thread, while this one shares its input state with it (see Share)
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint attach, uint to, bool on);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, IntPtr process);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] state);
+    [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] state);
+
+    public TopStrip(IntPtr window)
+    {
+        Window = window;
+        CreateHandle(new CreateParams { Caption = "", Style = WS_POPUP, ExStyle = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE });
+        watch.Interval = 30;
+        watch.Tick += delegate { Watch(); };
+    }
+
+    // Finds, row by row, where the window says the strip's area would resize it, and draws the strip to
+    // catch the mouse there. Not shown if the window doesn't answer in time (asked again soon after), or
+    // nothing there resizes it.
+    public void Measure(Native.RECT where)
+    {
+        area = where;
+        measuredAt = Environment.TickCount;
+        measured = false;
+        int rows = area.B - area.T;
+        var f = new int[rows];
+        var t = new int[rows];
+        bool any = false;
+        for (int i = 0; i < rows; i++)
+        {
+            int y = area.T + i;
+            if (i > 0 && t[i - 1] > f[i - 1])
+            {
+                int same = SameSpan(y, f[i - 1], t[i - 1]);   // usually as the row above
+                if (same < 0) return;
+                if (same > 0) { f[i] = f[i - 1]; t[i] = t[i - 1]; any = true; continue; }
+            }
+            if (!Span(y, out f[i], out t[i])) return;
+            any |= t[i] > f[i];
+        }
+        if (!any) return;
+        from = f;
+        to = t;
+        Draw();
+        measured = true;
+    }
+
+    // The part of one row the window would resize: the stretch through the middle of the screen, from
+    // its first column to just past its last; none if the middle doesn't resize it. False if the window
+    // doesn't answer in time.
+    bool Span(int y, out int a, out int b)
+    {
+        a = b = 0;
+        int mid = (area.L + area.R) / 2, hit = Hit(mid, y);
+        if (hit < 0) return false;
+        if (!Resizes(hit)) return true;
+        int first = Hit(area.L, y), last = Hit(area.R - 1, y);
+        if (first < 0 || last < 0) return false;
+        a = Resizes(first) ? area.L : Change(y, area.L, mid, true);
+        b = Resizes(last) ? area.R : Change(y, mid, area.R - 1, false);
+        if (a < 0 || b < 0) { a = b = 0; return false; }
+        return true;
+    }
+
+    // The first column after lo, up to hi, where the window's answer is (resize or not) as at hi, by
+    // halving; -1 if it doesn't answer in time.
+    int Change(int y, int lo, int hi, bool resizesAtHi)
+    {
+        while (hi - lo > 1)
+        {
+            int mid = (lo + hi) / 2, hit = Hit(mid, y);
+            if (hit < 0) return -1;
+            if (Resizes(hit) == resizesAtHi) hi = mid; else lo = mid;
+        }
+        return hi;
+    }
+
+    // 1 if the window resizes from column a to just before b in this row too (checked at both ends and
+    // just past them), 0 if not, -1 if it doesn't answer in time.
+    int SameSpan(int y, int a, int b)
+    {
+        int[] xs = { a, b - 1, a - 1, b };
+        for (int k = 0; k < xs.Length; k++)
+        {
+            if (xs[k] < area.L || xs[k] >= area.R) continue;   // past the screen's edge
+            int hit = Hit(xs[k], y);
+            if (hit < 0) return -1;
+            if (Resizes(hit) != (k < 2)) return 0;
+        }
+        return 1;
+    }
+
+    // What the window says is at a point of the screen (WM_NCHITTEST); -1 if it doesn't answer in time.
+    int Hit(int x, int y)
+    {
+        IntPtr hit;
+        if (Native.SendMessageTimeout(Window, 0x84, IntPtr.Zero, (IntPtr)((y << 16) | (x & 0xFFFF)), 2 /* SMTO_ABORTIFHUNG */, 100, out hit) == IntPtr.Zero)
+            return -1;
+        return hit.ToInt32();
+    }
+
+    static bool Resizes(int hit) { return hit >= 10 && hit <= 17; }   // HTLEFT to HTBOTTOMRIGHT
+
+    // Black at 1/255 where it catches the mouse, which leaves the window's colors as they are, and
+    // nothing (so clicks go through) elsewhere.
+    void Draw()
+    {
+        int width = area.R - area.L, height = area.B - area.T;
+        var pixels = new int[width * height];
+        for (int i = 0; i < height; i++)
+            for (int x = from[i]; x < to[i]; x++) pixels[i * width + x - area.L] = 0x01000000;
+        IntPtr memory = Native.CreateCompatibleDC(IntPtr.Zero), bits;
+        var info = new Native.BITMAPINFOHEADER();
+        info.Size = Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
+        info.Width = width;
+        info.Height = -height;   // top row first
+        info.Planes = 1;
+        info.BitCount = 32;
+        IntPtr bitmap = Native.CreateDIBSection(memory, ref info, 0, out bits, IntPtr.Zero, 0);
+        if (bitmap != IntPtr.Zero)
+        {
+            Marshal.Copy(pixels, 0, bits, pixels.Length);
+            IntPtr old = Native.SelectObject(memory, bitmap);
+            var at = new Native.POINT { X = area.L, Y = area.T };
+            var size = new Native.SIZE { CX = width, CY = height };
+            var zero = new Native.POINT();
+            var blend = new Native.BLENDFUNCTION { BlendOp = 0 /* AC_SRC_OVER */, SourceConstantAlpha = 255, AlphaFormat = 1 /* AC_SRC_ALPHA */ };
+            Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref at, ref size, memory, ref zero, 0, ref blend, 2 /* ULW_ALPHA */);
+            Native.SelectObject(memory, old);
+            Native.DeleteObject(bitmap);
+        }
+        Native.DeleteDC(memory);
+    }
+
+    // Shows it just above its window, if it isn't there already.
+    public void Keep()
+    {
+        if (!measured)
+        {
+            if (area.B <= area.T || unchecked(Environment.TickCount - measuredAt) < 250) return;
+            Measure(area);
+            if (!measured) return;
+        }
+        IntPtr above = Native.GetWindow(Window, GW_HWNDPREV);
+        if (above == Handle)
+        {
+            if (!shown) Native.SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        else
+        {
+            // Just under the window above the browser; at the top, under the always-on-top windows, when
+            // only those are above it.
+            bool top = above == IntPtr.Zero || (Native.GetWindowLong(above, -20 /* GWL_EXSTYLE */) & WS_EX_TOPMOST) != 0;
+            Native.SetWindowPos(Handle, top ? IntPtr.Zero /* HWND_TOP */ : above, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        }
+        shown = true;
+    }
+
+    public void Hide()
+    {
+        if (pressing || pressButton != 0) { pressing = false; pressButton = 0; Native.ReleaseCapture(); }
+        if (!shown) return;
+        Native.SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+        shown = false;
+    }
+
+    protected override void WndProc(ref Message msg)
+    {
+        switch (msg.Msg)
+        {
+            case WM_MOUSEACTIVATE: msg.Result = (IntPtr)MA_NOACTIVATE; return;   // a click never makes this the active window
+            case WM_SETCURSOR: Cursor.Current = Cursors.Default; msg.Result = (IntPtr)1; return;   // the normal pointer
+            case WM_LBUTTONDOWN: Press(At(msg.LParam)); return;
+            case WM_MOUSEMOVE: if (pressing) Drag(At(msg.LParam)); return;
+            case WM_LBUTTONUP: Release(At(msg.LParam)); return;
+            case WM_RBUTTONUP: Menu(At(msg.LParam)); return;
+            case WM_CAPTURECHANGED: pressing = false; pressButton = 0; break;
+        }
+        base.WndProc(ref msg);
+    }
+
+    // A point of a mouse message, on the screen.
+    Point At(IntPtr lParam)
+    {
+        int value = unchecked((int)(long)lParam);
+        return new Point(area.L + (short)(value & 0xFFFF), area.T + (short)(value >> 16));
+    }
+
+    static IntPtr Pack(Point p) { return (IntPtr)((p.Y << 16) | (p.X & 0xFFFF)); }
+
+    void Press(Point at)
+    {
+        int button = ButtonBelow(at);
+        if (button != 0) { pressButton = button; Native.SetCapture(Handle); return; }
+        int now = Environment.TickCount;
+        Size near = SystemInformation.DoubleClickSize;
+        if (lastPress != 0 && unchecked(now - lastPress) <= SystemInformation.DoubleClickTime
+            && Math.Abs(at.X - lastPressAt.X) <= near.Width / 2 && Math.Abs(at.Y - lastPressAt.Y) <= near.Height / 2)
+        {
+            lastPress = 0;
+            if (Native.IsWindowEnabled(Window)) Underneath.RestoreFromStrip(Window); else Activate();
+            return;
+        }
+        lastPress = now == 0 ? 1 : now;
+        lastPressAt = at;
+        Activate();
+        pressing = true;
+        pressAt = at;
+        Native.SetCapture(Handle);
+    }
+
+    // Moved far enough while pressed: the window's own move, as from its title bar, with snapping, and
+    // its restore size where it is let go.
+    void Drag(Point at)
+    {
+        Size drag = SystemInformation.DragSize;
+        if (Math.Abs(at.X - pressAt.X) <= drag.Width / 2 && Math.Abs(at.Y - pressAt.Y) <= drag.Height / 2) return;
+        pressing = false;
+        lastPress = 0;   // not the first click of a double-click
+        Native.ReleaseCapture();
+        if (!Native.IsWindowEnabled(Window)) return;   // a dialog of its own is open
+        moveStarted = false;
+        upSince = 0;
+        watchSince = Environment.TickCount;
+        letGoSent = calledOff = false;
+        Share(true);
+        Native.PostMessage(Window, WM_SYSCOMMAND, (IntPtr)SC_DRAGMOVE, Pack(pressAt));
+        watch.Start();
+    }
+
+    // Windows starts a window's move only if the window's own thread saw the button go down, and the
+    // browser's didn't: this one did. So this thread shares its input state with the browser's, with the
+    // button down in it, until the move has started.
+    void Share(bool on)
+    {
+        if (on && sharedWith == 0)
+        {
+            uint thread = GetWindowThreadProcessId(Window, IntPtr.Zero), mine = GetCurrentThreadId();
+            if (thread == 0 || thread == mine || !AttachThreadInput(mine, thread, true)) return;
+            sharedWith = thread;
+            var keys = new byte[256];
+            GetKeyboardState(keys);
+            keys[1 /* VK_LBUTTON */] |= 0x80;
+            SetKeyboardState(keys);
+        }
+        else if (!on && sharedWith != 0)
+        {
+            AttachThreadInput(GetCurrentThreadId(), sharedWith, false);
+            sharedWith = 0;
+        }
+    }
+
+    // This thread saw the button go down on the strip, but its let-go went to the browser.
+    static void ButtonUp()
+    {
+        var keys = new byte[256];
+        GetKeyboardState(keys);
+        keys[1 /* VK_LBUTTON */] &= 0x7F;
+        SetKeyboardState(keys);
+    }
+
+    public void MoveStarted() { moveStarted = true; Share(false); }
+
+    // The window picks up the move a moment after it is asked to. If the button was let go before that,
+    // it would wait for a let-go that already happened and follow the pointer until the next click. So
+    // once the button has been up for a moment and the move has not ended, the window is told it was let
+    // go, and if that doesn't end it, the move is called off.
+    void Watch()
+    {
+        int now = Environment.TickCount, since = unchecked(now - watchSince);
+        if (since > 2000) Share(false);
+        int button = SystemInformation.MouseButtonsSwapped ? 2 /* VK_RBUTTON */ : 1 /* VK_LBUTTON */;
+        if ((Native.GetAsyncKeyState(button) & 0x8000) != 0 && since < 120000) { upSince = 0; return; }
+        if (!moveStarted)
+        {
+            if (since > 2000) { watch.Stop(); ButtonUp(); }   // it never started
+            return;
+        }
+        if (upSince == 0) { upSince = now == 0 ? 1 : now; return; }
+        int up = unchecked(now - upSince);
+        if (!Underneath.Moving(Window) || up > 600) { watch.Stop(); Share(false); ButtonUp(); return; }
+        if (up >= 100 && !letGoSent) { letGoSent = true; Native.PostMessage(Window, (uint)WM_LBUTTONUP, IntPtr.Zero, IntPtr.Zero); }
+        if (up >= 400 && !calledOff) { calledOff = true; Native.PostMessage(Window, WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero); }
+    }
+
+    void Release(Point at)
+    {
+        if (pressButton != 0)
+        {
+            int button = pressButton;
+            pressButton = 0;
+            Native.ReleaseCapture();
+            if (at.X >= area.L && at.X < area.R && at.Y >= area.T && at.Y < area.B && ButtonBelow(at) == button) Click(button);
+            return;
+        }
+        if (pressing) { pressing = false; Native.ReleaseCapture(); }
+    }
+
+    // A click above one of the window's own buttons.
+    void Click(int button)
+    {
+        if (!Native.IsWindowEnabled(Window)) { Activate(); return; }
+        if (button == HTMINBUTTON) Native.PostMessage(Window, WM_SYSCOMMAND, (IntPtr)SC_MINIMIZE, IntPtr.Zero);
+        else if (button == HTMAXBUTTON) Underneath.RestoreFromStrip(Window);   // as on a maximized window: its restore size
+        else if (button == HTCLOSE) Native.PostMessage(Window, WM_SYSCOMMAND, (IntPtr)SC_CLOSE, IntPtr.Zero);
+    }
+
+    void Menu(Point at)
+    {
+        if (ButtonBelow(at) != 0) return;
+        Activate();
+        Native.PostMessage(Window, WM_SYSMENU, IntPtr.Zero, Pack(at));
+    }
+
+    // Brings the browser to the front, as a click on its title bar does; or the dialog it has open.
+    void Activate()
+    {
+        IntPtr target = Native.IsWindowEnabled(Window) ? Window : Native.GetLastActivePopup(Window);
+        if (target != IntPtr.Zero && Native.GetForegroundWindow() != target) Native.SetForegroundWindow(target);
+    }
+
+    // The window's own button just below a point of the strip: minimize, maximize or close; or 0.
+    int ButtonBelow(Point at)
+    {
+        for (int y = at.Y + 1; y < at.Y + 48; y++)
+        {
+            int hit = Hit(at.X, y);
+            if (hit < 0) return 0;
+            if (Resizes(hit)) continue;
+            return hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE ? hit : 0;
+        }
+        return 0;
+    }
+
+    public void Dispose()
+    {
+        watch.Dispose();
+        Share(false);
+        DestroyHandle();
+    }
 }
 
 static class Taskbars
@@ -2430,7 +2896,8 @@ sealed class App : NativeWindow, IDisposable
     bool checkPosted;
     const uint EVENT_SYSTEM_FOREGROUND = 0x3, EVENT_SYSTEM_MOVESIZESTART = 0xA, EVENT_SYSTEM_MOVESIZEEND = 0xB;
     const uint EVENT_SYSTEM_MINIMIZESTART = 0x16, EVENT_SYSTEM_MINIMIZEEND = 0x17;
-    const uint EVENT_OBJECT_NAMECHANGE = 0x800C, WINEVENT_SKIPOWNPROCESS = 0x2;
+    const uint EVENT_OBJECT_NAMECHANGE = 0x800C, EVENT_OBJECT_CLOAKED = 0x8017, EVENT_OBJECT_UNCLOAKED = 0x8018;
+    const uint WINEVENT_SKIPOWNPROCESS = 0x2;
 
     // Time between checks: quick while the PC is in use, slower when nobody is scrolling. While a
     // full-screen app covers the taskbar, often enough to come back soon after it ends, which a video
@@ -2447,7 +2914,7 @@ sealed class App : NativeWindow, IDisposable
     readonly ToolStripMenuItem startupItem = new ToolStripMenuItem("Start with Windows");
     readonly ToolStripMenuItem underItem = new ToolStripMenuItem("Apps shown under the taskbar");
     readonly ContextMenuStrip appsMenu = new ContextMenuStrip();   // the same list, from the Settings window
-    readonly Native.WinEventProc windowChanged, windowRenamed;
+    readonly Native.WinEventProc windowChanged, windowRenamed, windowCloaked;
     readonly IntPtr[] hooks;
     readonly IntPtr iconHandle;
     SettingsWindow settingsWindow;
@@ -2515,11 +2982,19 @@ sealed class App : NativeWindow, IDisposable
             Extension.RenamedWindow = hwnd;
             Extension.LastRename = Environment.TickCount;
         };
+        // A window hidden or shown again by Windows, as when switching virtual desktops: the strip over a
+        // full-size browser goes with it.
+        windowCloaked = (hook, ev, hwnd, obj, child, thread, time) =>
+        {
+            if (obj == 0 && child == 0) Underneath.KeepStrips();
+        };
         hooks = new[] { EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND,
                 EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND }.Select(
             ev => Native.SetWinEventHook(ev, ev, IntPtr.Zero, windowChanged, 0, 0, 0))
             .Concat(new[] { Native.SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, IntPtr.Zero,
-                windowRenamed, 0, 0, WINEVENT_SKIPOWNPROCESS) }).ToArray();
+                windowRenamed, 0, 0, WINEVENT_SKIPOWNPROCESS),
+                Native.SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, IntPtr.Zero,
+                windowCloaked, 0, 0, WINEVENT_SKIPOWNPROCESS) }).ToArray();
         // A window changed here: checked as soon as this change is done (not in the middle of it),
         // and quickly for a moment after.
         Underneath.Changed = delegate
@@ -2535,7 +3010,7 @@ sealed class App : NativeWindow, IDisposable
     void CheckAll()
     {
         Underneath.On = !autoHide && Settings.On && Settings.PagesUnder;
-        if (!Underneath.On) Underneath.ReleaseAll();
+        if (!Underneath.On) Underneath.ReleaseAll(); else Underneath.KeepStrips();
         bool busy = false, covered = false;
         foreach (Extension extension in extensions.Values)
         {
